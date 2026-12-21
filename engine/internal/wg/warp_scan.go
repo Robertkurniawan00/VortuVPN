@@ -1,6 +1,7 @@
 package wg
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -333,23 +334,46 @@ func DefaultWarpCandidateEndpoints(extra []string) []string {
 // ScanWorkingWarpEndpoints tests candidate endpoints concurrently using real WireGuard Noise_IK handshakes
 // and returns verified working nodes sorted by ascending handshake RTT.
 func ScanWorkingWarpEndpoints(privateKeyB64, peerPubKeyB64 string, extra []string, maxResults int) []ProbeCandidate {
+	return ScanWorkingWarpEndpointsCtx(context.Background(), privateKeyB64, peerPubKeyB64, extra, maxResults)
+}
+
+// ScanWorkingWarpEndpointsCtx behaves like ScanWorkingWarpEndpoints and aborts promptly when ctx is cancelled
+// or once maxResults healthy endpoints have been found.
+func ScanWorkingWarpEndpointsCtx(ctx context.Context, privateKeyB64, peerPubKeyB64 string, extra []string, maxResults int) []ProbeCandidate {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	candidates := DefaultWarpCandidateEndpoints(extra)
 	var wgSync sync.WaitGroup
 	var mu sync.Mutex
 	var results []ProbeCandidate
-	sem := make(chan struct{}, 32)
+	sem := make(chan struct{}, 24)
 
+loop:
 	for _, ep := range candidates {
+		select {
+		case <-scanCtx.Done():
+			break loop
+		case sem <- struct{}{}:
+		}
 		wgSync.Add(1)
 		go func(target string) {
 			defer wgSync.Done()
-			sem <- struct{}{}
 			defer func() { <-sem }()
-
-			if rtt, ok := ProbeWireGuardHandshake(privateKeyB64, peerPubKeyB64, "", target, "", 1700*time.Millisecond); ok {
+			if scanCtx.Err() != nil {
+				return
+			}
+			if rtt, ok := ProbeWireGuardHandshake(privateKeyB64, peerPubKeyB64, "", target, "", 1600*time.Millisecond); ok {
 				mu.Lock()
 				results = append(results, ProbeCandidate{Endpoint: target, LatencyMs: rtt})
+				shouldStop := maxResults > 0 && len(results) >= maxResults*2
 				mu.Unlock()
+				if shouldStop {
+					cancel()
+				}
 			}
 		}(ep)
 	}

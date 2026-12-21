@@ -112,27 +112,11 @@ public static class Win32Network
 
     private const string KillSwitchRulePrefix = "VortuVPN_KillSwitch_";
 
-    public static async Task EnableFirewallFallbackAsync(string endpointIp, int endpointPort, string tunnelSubnetCidr, string protocol = "UDP", CancellationToken ct = default)
-    {
-        await DisableFirewallFallbackAsync(ct).ConfigureAwait(false);
-        string proto = string.Equals(protocol, "TCP", StringComparison.OrdinalIgnoreCase) ? "TCP" : "UDP";
-        string[] commands =
-        [
-            $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix}AllowLoopback\" dir=out action=allow remoteip=127.0.0.0/8 enable=yes",
-            $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix}AllowLAN\" dir=out action=allow remoteip=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16 enable=yes",
-            $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix}AllowTunnel\" dir=out action=allow localip={tunnelSubnetCidr} enable=yes",
-            $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix}AllowEndpoint\" dir=out action=allow protocol={proto} remoteip={endpointIp} remoteport={endpointPort} enable=yes",
-            $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix}BlockLeak\" dir=out action=block remoteip=0.0.0.0/0 enable=yes"
-        ];
-        foreach (var args in commands)
-        {
-            await RunNetshAsync(args, ct).ConfigureAwait(false);
-        }
-    }
-
     public static async Task DisableFirewallFallbackAsync(CancellationToken ct = default)
     {
         if (!IsRunningElevated()) return;
+        // Clean up any legacy persistent netsh rules left by older versions (note: Windows Firewall evaluates
+        // explicit outbound Block rules before Allow rules, so VortuVPN exclusively uses native kernel WFP sessions).
         string[] suffixes = ["AllowLoopback", "AllowLAN", "AllowTunnel", "AllowEndpoint", "BlockLeak"];
         foreach (var s in suffixes)
         {

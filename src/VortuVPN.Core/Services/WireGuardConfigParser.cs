@@ -64,7 +64,7 @@ public static class WireGuardConfigParser
                     case "dns":
                         foreach (var dns in val.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                         {
-                            if (!dns.Contains(':'))
+                            if (!string.IsNullOrWhiteSpace(dns))
                                 profile.DnsServers.Add(dns);
                         }
                         break;
@@ -90,7 +90,7 @@ public static class WireGuardConfigParser
                     case "allowedips":
                         foreach (var cidr in val.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                         {
-                            if (!cidr.Contains(':'))
+                            if (!string.IsNullOrWhiteSpace(cidr))
                                 profile.AllowedIps.Add(cidr);
                         }
                         break;

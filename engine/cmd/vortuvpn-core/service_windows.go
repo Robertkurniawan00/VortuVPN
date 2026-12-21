@@ -51,6 +51,23 @@ func (m *coreService) Execute(args []string, r <-chan svc.ChangeRequest, changes
 	}
 }
 
+func quoteWindowsPath(p string) string {
+	trimmed := strings.Trim(strings.TrimSpace(p), `"`)
+	if strings.ContainsAny(trimmed, " \t") {
+		return `"` + trimmed + `"`
+	}
+	return trimmed
+}
+
+func configureServiceRecovery(s *mgr.Service) {
+	actions := []mgr.RecoveryAction{
+		{Type: mgr.ServiceRestart, Delay: 2 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 10 * time.Second},
+	}
+	_ = s.SetRecoveryActions(actions, 3600)
+}
+
 func handleServiceCommand(cmd string) error {
 	switch cmd {
 	case "install":
@@ -58,6 +75,7 @@ func handleServiceCommand(cmd string) error {
 		if err != nil {
 			return err
 		}
+		quotedExe := quoteWindowsPath(exePath)
 		m, err := mgr.Connect()
 		if err != nil {
 			return fmt.Errorf("SCM connect failed (Administrator required): %w", err)
@@ -65,10 +83,11 @@ func handleServiceCommand(cmd string) error {
 		defer m.Disconnect()
 
 		if existing, err := m.OpenService(serviceName); err == nil {
-			if cfg, cErr := existing.Config(); cErr == nil && !strings.EqualFold(strings.Trim(cfg.BinaryPathName, `"`), exePath) {
-				cfg.BinaryPathName = exePath
+			if cfg, cErr := existing.Config(); cErr == nil && !strings.EqualFold(cfg.BinaryPathName, quotedExe) {
+				cfg.BinaryPathName = quotedExe
 				_ = existing.UpdateConfig(cfg)
 			}
+			configureServiceRecovery(existing)
 			existing.Close()
 			return startServiceInternal(m)
 		}
@@ -83,6 +102,7 @@ func handleServiceCommand(cmd string) error {
 			return fmt.Errorf("CreateService failed: %w", err)
 		}
 		defer s.Close()
+		configureServiceRecovery(s)
 
 		if err := s.Start(); err != nil {
 			return fmt.Errorf("service created but Start failed: %w", err)

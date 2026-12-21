@@ -352,6 +352,61 @@ func buildServerUAPI(cfg ServerConfig) (string, error) {
 	return b.String(), nil
 }
 
+func parsePerPeerStats(uapiText string, peers []PeerConfig) []map[string]any {
+	byHex := make(map[string]string, len(peers))
+	for _, p := range peers {
+		if h, err := wg.Base64ToHex(p.PublicKey); err == nil {
+			byHex[strings.ToLower(h)] = p.Name
+		}
+	}
+	type peerEntry struct {
+		pubHex    string
+		rx        uint64
+		tx        uint64
+		handshake int64
+	}
+	var entries []peerEntry
+	var cur *peerEntry
+	for _, raw := range strings.Split(uapiText, "\n") {
+		line := strings.TrimSpace(raw)
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "public_key":
+			entries = append(entries, peerEntry{pubHex: strings.ToLower(v)})
+			cur = &entries[len(entries)-1]
+		case "rx_bytes":
+			if cur != nil {
+				_, _ = fmt.Sscanf(v, "%d", &cur.rx)
+			}
+		case "tx_bytes":
+			if cur != nil {
+				_, _ = fmt.Sscanf(v, "%d", &cur.tx)
+			}
+		case "last_handshake_time_sec":
+			if cur != nil {
+				_, _ = fmt.Sscanf(v, "%d", &cur.handshake)
+			}
+		}
+	}
+	out := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		name := byHex[e.pubHex]
+		if name == "" {
+			name = e.pubHex[:min(12, len(e.pubHex))]
+		}
+		out = append(out, map[string]any{
+			"name":             name,
+			"rx_bytes":         e.rx,
+			"tx_bytes":         e.tx,
+			"latest_handshake": e.handshake,
+		})
+	}
+	return out
+}
+
 func serveStatsHTTP(addr string, dev *device.Device, cfg ServerConfig) *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
@@ -370,6 +425,7 @@ func serveStatsHTTP(addr string, dev *device.Device, cfg ServerConfig) *http.Ser
 			"total_rx_bytes":   stats.RxBytes,
 			"total_tx_bytes":   stats.TxBytes,
 			"latest_handshake": stats.LastHandshakeUnix,
+			"peers":            parsePerPeerStats(raw, cfg.Peers),
 		})
 	})
 	srv := &http.Server{
@@ -450,5 +506,9 @@ func saveConfig(path string, cfg ServerConfig) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, raw, 0o600)
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }

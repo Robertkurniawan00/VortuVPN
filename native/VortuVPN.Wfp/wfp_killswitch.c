@@ -6,6 +6,7 @@
 #include <initguid.h>
 #include <fwpmu.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <wchar.h>
 
 /* Official Windows Filtering Platform layer & condition GUIDs */
@@ -37,11 +38,15 @@ DEFINE_GUID(VV_WFP_APPGUARD_SUBLAYER_GUID, 0x9c8b42a1, 0x71e4, 0x4b2f, 0x9a, 0x3
 #define FWPM_SESSION_FLAG_DYNAMIC 0x00000001
 #endif
 
-/* Dynamic WFP session handles & synchronization lock */
+#define VV_MAX_APP_PATH 4096
+#define VV_LOCAL_PROXY_PORT 10808
+
+/* Dynamic WFP session handles, cached filter count & synchronization lock */
 static INIT_ONCE g_lock_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_wfp_lock;
 static HANDLE g_wfp_session = NULL;
 static HANDLE g_appguard_session = NULL;
+static int g_appguard_cached_count = 0;
 
 static BOOL CALLBACK init_wfp_lock_cb(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *Context) {
     (void)InitOnce;
@@ -179,55 +184,34 @@ static DWORD add_v4_cidr_permit(HANDLE engine, const wchar_t *name, uint32_t add
     return add_filter_on_layers(engine, name, layers, 2, FWP_ACTION_PERMIT, weight, &cond, 1);
 }
 
-static DWORD permit_app_exe_v4_udp(HANDLE engine, const wchar_t *name, const wchar_t *exePath, uint8_t weight) {
-    FWP_BYTE_BLOB *appBlob = NULL;
-    DWORD st = FwpmGetAppIdFromFileName0(exePath, &appBlob);
-    if (st != ERROR_SUCCESS || appBlob == NULL) {
-        return ERROR_SUCCESS;
+static DWORD add_v4_cidr_block_port(HANDLE engine, const wchar_t *name, uint32_t addrHost, uint32_t maskHost, uint16_t port, uint8_t weight) {
+    FWP_V4_ADDR_AND_MASK addrMask = { addrHost, maskHost };
+    UINT8 protos[2] = { IPPROTO_UDP, IPPROTO_TCP };
+    const GUID l4 = VV_FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+
+    for (int i = 0; i < 2; i++) {
+        FWPM_FILTER_CONDITION0 conds[3];
+        ZeroMemory(conds, sizeof(conds));
+
+        conds[0].fieldKey = VV_FWPM_CONDITION_IP_REMOTE_ADDRESS;
+        conds[0].matchType = FWP_MATCH_EQUAL;
+        conds[0].conditionValue.type = FWP_V4_ADDR_MASK;
+        conds[0].conditionValue.v4AddrMask = &addrMask;
+
+        conds[1].fieldKey = VV_FWPM_CONDITION_IP_PROTOCOL;
+        conds[1].matchType = FWP_MATCH_EQUAL;
+        conds[1].conditionValue.type = FWP_UINT8;
+        conds[1].conditionValue.uint8 = protos[i];
+
+        conds[2].fieldKey = VV_FWPM_CONDITION_IP_REMOTE_PORT;
+        conds[2].matchType = FWP_MATCH_EQUAL;
+        conds[2].conditionValue.type = FWP_UINT16;
+        conds[2].conditionValue.uint16 = port;
+
+        DWORD st = add_filter_on_layers(engine, name, &l4, 1, FWP_ACTION_BLOCK, weight, conds, 3);
+        if (st != ERROR_SUCCESS) return st;
     }
-
-    FWPM_FILTER_CONDITION0 conds[2];
-    ZeroMemory(conds, sizeof(conds));
-    conds[0].fieldKey = VV_FWPM_CONDITION_ALE_APP_ID;
-    conds[0].matchType = FWP_MATCH_EQUAL;
-    conds[0].conditionValue.type = FWP_BYTE_BLOB_TYPE;
-    conds[0].conditionValue.byteBlob = appBlob;
-
-    conds[1].fieldKey = VV_FWPM_CONDITION_IP_PROTOCOL;
-    conds[1].matchType = FWP_MATCH_EQUAL;
-    conds[1].conditionValue.type = FWP_UINT8;
-    conds[1].conditionValue.uint8 = IPPROTO_UDP;
-
-    const GUID layers[2] = {
-        VV_FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-        VV_FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4
-    };
-    st = add_filter_on_layers(engine, name, layers, 2, FWP_ACTION_PERMIT, weight, conds, 2);
-    FwpmFreeMemory0((void **)&appBlob);
-    return st;
-}
-
-static DWORD permit_app_exe_v4_transport(HANDLE engine, const wchar_t *name, const wchar_t *exePath, uint8_t weight) {
-    FWP_BYTE_BLOB *appBlob = NULL;
-    DWORD st = FwpmGetAppIdFromFileName0(exePath, &appBlob);
-    if (st != ERROR_SUCCESS || appBlob == NULL) {
-        return ERROR_SUCCESS;
-    }
-
-    FWPM_FILTER_CONDITION0 cond;
-    ZeroMemory(&cond, sizeof(cond));
-    cond.fieldKey = VV_FWPM_CONDITION_ALE_APP_ID;
-    cond.matchType = FWP_MATCH_EQUAL;
-    cond.conditionValue.type = FWP_BYTE_BLOB_TYPE;
-    cond.conditionValue.byteBlob = appBlob;
-
-    const GUID layers[2] = {
-        VV_FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-        VV_FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4
-    };
-    st = add_filter_on_layers(engine, name, layers, 2, FWP_ACTION_PERMIT, weight, &cond, 1);
-    FwpmFreeMemory0((void **)&appBlob);
-    return st;
+    return ERROR_SUCCESS;
 }
 
 static int disable_killswitch_locked(void) {
@@ -236,7 +220,6 @@ static int disable_killswitch_locked(void) {
         g_wfp_session = NULL;
     }
 
-    /* Also sweep any leftover non-dynamic filters if an earlier build crashed */
     HANDLE engine = NULL;
     DWORD status = FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, NULL, &engine);
     if (status != ERROR_SUCCESS) {
@@ -266,6 +249,7 @@ __declspec(dllexport) int __stdcall vv_wfp_disable_killswitch(void) {
 }
 
 static int clear_app_guard_locked(void) {
+    g_appguard_cached_count = 0;
     if (g_appguard_session != NULL) {
         FwpmEngineClose0(g_appguard_session);
         g_appguard_session = NULL;
@@ -301,35 +285,7 @@ __declspec(dllexport) int __stdcall vv_wfp_clear_app_guard(void) {
 
 __declspec(dllexport) int __stdcall vv_wfp_get_app_guard_count(void) {
     lock_wfp();
-    HANDLE engine = NULL;
-    if (FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, NULL, &engine) != ERROR_SUCCESS) {
-        unlock_wfp();
-        return 0;
-    }
-
-    HANDLE enumHandle = NULL;
-    FWPM_FILTER_ENUM_TEMPLATE0 tmpl;
-    ZeroMemory(&tmpl, sizeof(tmpl));
-    tmpl.actionMask = 0xFFFFFFFF;
-
-    int count = 0;
-    if (FwpmFilterCreateEnumHandle0(engine, &tmpl, &enumHandle) == ERROR_SUCCESS) {
-        FWPM_FILTER0 **filters = NULL;
-        UINT32 numEntries = 0;
-        while (FwpmFilterEnum0(engine, enumHandle, 128, &filters, &numEntries) == ERROR_SUCCESS && numEntries > 0) {
-            for (UINT32 i = 0; i < numEntries; i++) {
-                if (IsEqualGUID(&filters[i]->subLayerKey, &VV_WFP_APPGUARD_SUBLAYER_GUID)) {
-                    count++;
-                }
-            }
-            FwpmFreeMemory0((void **)&filters);
-            filters = NULL;
-            numEntries = 0;
-        }
-        FwpmFilterDestroyEnumHandle0(engine, enumHandle);
-    }
-
-    FwpmEngineClose0(engine);
+    int count = (g_appguard_session != NULL) ? g_appguard_cached_count : 0;
     unlock_wfp();
     return count;
 }
@@ -355,14 +311,16 @@ __declspec(dllexport) int __stdcall vv_wfp_is_active(void) {
     return (st == ERROR_SUCCESS) ? 1 : 0;
 }
 
-__declspec(dllexport) int __stdcall vv_wfp_enable_killswitch(
+static int enable_killswitch_impl(
     uint32_t endpointIpv4HostOrder,
+    const uint8_t *endpointIpv6Bytes,
     uint16_t endpointPort,
+    uint8_t endpointProto,
     uint64_t tunLuid,
-    int allowLan
+    int allowLan,
+    int blockIpv6
 ) {
     lock_wfp();
-    /* Close prior dynamic session + clean any orphaned static filters first */
     disable_killswitch_locked();
 
     FWPM_SESSION0 sessionCfg;
@@ -403,30 +361,7 @@ __declspec(dllexport) int __stdcall vv_wfp_enable_killswitch(
     status = FwpmSubLayerAdd0(engine, &sublayer, NULL);
     if (status != ERROR_SUCCESS) goto abort_tx;
 
-    /* 0. Permit core daemon IPv4 UDP (WireGuard/WARP probes) and OpenVPN IPv4 transport paths */
-    {
-        wchar_t selfPath[MAX_PATH];
-        DWORD nLen = GetModuleFileNameW(NULL, selfPath, MAX_PATH);
-        if (nLen > 0 && nLen < MAX_PATH) {
-            status = permit_app_exe_v4_udp(engine, L"VortuVPN Allow Core Daemon UDP", selfPath, 15);
-            if (status != ERROR_SUCCESS) goto abort_tx;
-
-            wchar_t *slash = wcsrchr(selfPath, L'\\');
-            if (slash != NULL && (size_t)(slash - selfPath + 24) < MAX_PATH) {
-                wcscpy(slash + 1, L"openvpn\\openvpn.exe");
-                status = permit_app_exe_v4_transport(engine, L"VortuVPN Allow OpenVPN Engine", selfPath, 15);
-                if (status != ERROR_SUCCESS) goto abort_tx;
-
-                wcscpy(slash + 1, L"openvpn.exe");
-                status = permit_app_exe_v4_transport(engine, L"VortuVPN Allow OpenVPN Sibling", selfPath, 15);
-                if (status != ERROR_SUCCESS) goto abort_tx;
-            }
-        }
-        status = permit_app_exe_v4_transport(engine, L"VortuVPN Allow System OpenVPN", L"C:\\Program Files\\OpenVPN\\bin\\openvpn.exe", 15);
-        if (status != ERROR_SUCCESS) goto abort_tx;
-    }
-
-    /* 1. Permit true Loopback flag on all ALE layers plus 127/8, Link-Local, DHCP (and RFC1918 LAN if allowLan != 0) */
+    /* 1. Permit true Loopback flag on all ALE layers plus 127/8, Link-Local, DHCP */
     {
         FWPM_FILTER_CONDITION0 lbCond;
         ZeroMemory(&lbCond, sizeof(lbCond));
@@ -448,21 +383,29 @@ __declspec(dllexport) int __stdcall vv_wfp_enable_killswitch(
     status = add_v4_cidr_permit(engine, L"VortuVPN Allow Loopback 127/8", 0x7F000000u, 0xFF000000u, 14);
     if (status != ERROR_SUCCESS) goto abort_tx;
     if (allowLan != 0) {
-        status = add_v4_cidr_permit(engine, L"VortuVPN Allow LAN 10/8", 0x0A000000u, 0xFF000000u, 14);
+        status = add_v4_cidr_permit(engine, L"VortuVPN Allow LAN 10/8", 0x0A000000u, 0xFF000000u, 13);
         if (status != ERROR_SUCCESS) goto abort_tx;
-        status = add_v4_cidr_permit(engine, L"VortuVPN Allow LAN 172.16/12", 0xAC100000u, 0xFFF00000u, 14);
+        status = add_v4_cidr_permit(engine, L"VortuVPN Allow LAN 172.16/12", 0xAC100000u, 0xFFF00000u, 13);
         if (status != ERROR_SUCCESS) goto abort_tx;
-        status = add_v4_cidr_permit(engine, L"VortuVPN Allow LAN 192.168/16", 0xC0A80000u, 0xFFFF0000u, 14);
+        status = add_v4_cidr_permit(engine, L"VortuVPN Allow LAN 192.168/16", 0xC0A80000u, 0xFFFF0000u, 13);
         if (status != ERROR_SUCCESS) goto abort_tx;
-        status = add_v4_cidr_permit(engine, L"VortuVPN Allow Multicast 224/4", 0xE0000000u, 0xF0000000u, 14);
+        status = add_v4_cidr_permit(engine, L"VortuVPN Allow Multicast 224/4", 0xE0000000u, 0xF0000000u, 13);
+        if (status != ERROR_SUCCESS) goto abort_tx;
+
+        /* Prevent LAN DNS leaks (e.g. router DNS at 192.168.1.1:53) outside tunnel */
+        status = add_v4_cidr_block_port(engine, L"VortuVPN Block LAN DNS 10/8", 0x0A000000u, 0xFF000000u, 53, 14);
+        if (status != ERROR_SUCCESS) goto abort_tx;
+        status = add_v4_cidr_block_port(engine, L"VortuVPN Block LAN DNS 172.16/12", 0xAC100000u, 0xFFF00000u, 53, 14);
+        if (status != ERROR_SUCCESS) goto abort_tx;
+        status = add_v4_cidr_block_port(engine, L"VortuVPN Block LAN DNS 192.168/16", 0xC0A80000u, 0xFFFF0000u, 53, 14);
         if (status != ERROR_SUCCESS) goto abort_tx;
     }
-    status = add_v4_cidr_permit(engine, L"VortuVPN Allow LinkLocal 169.254/16", 0xA9FE0000u, 0xFFFF0000u, 14);
+    status = add_v4_cidr_permit(engine, L"VortuVPN Allow LinkLocal 169.254/16", 0xA9FE0000u, 0xFFFF0000u, 13);
     if (status != ERROR_SUCCESS) goto abort_tx;
-    status = add_v4_cidr_permit(engine, L"VortuVPN Allow DHCP Broadcast", 0xFFFFFFFFu, 0xFFFFFFFFu, 14);
+    status = add_v4_cidr_permit(engine, L"VortuVPN Allow DHCP Broadcast", 0xFFFFFFFFu, 0xFFFFFFFFu, 13);
     if (status != ERROR_SUCCESS) goto abort_tx;
 
-    /* 2. Permit all traffic routed through the Wintun interface LUID (IPv4+IPv6 outbound & inbound) */
+    /* 2. Permit all traffic routed through the Wintun interface LUID (IPv4+IPv6 outbound & inbound, weight 15 overrides LAN DNS block for VPN internal DNS) */
     if (tunLuid != 0) {
         UINT64 luidVal = tunLuid;
         FWPM_FILTER_CONDITION0 tunCond;
@@ -478,18 +421,19 @@ __declspec(dllexport) int __stdcall vv_wfp_enable_killswitch(
             VV_FWPM_LAYER_ALE_AUTH_CONNECT_V6,
             VV_FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6
         };
-        status = add_filter_on_layers(engine, L"VortuVPN Allow Wintun LUID", allLayers, 4, FWP_ACTION_PERMIT, 13, &tunCond, 1);
+        status = add_filter_on_layers(engine, L"VortuVPN Allow Wintun LUID", allLayers, 4, FWP_ACTION_PERMIT, 15, &tunCond, 1);
         if (status != ERROR_SUCCESS) goto abort_tx;
     }
 
-    /* 3. Permit encrypted VPN transport packets (UDP/TCP) to active server endpoint */
+    /* 3. Permit encrypted VPN transport packets ONLY to active server endpoint & protocol */
     if (endpointIpv4HostOrder != 0 && endpointPort != 0) {
         FWP_V4_ADDR_AND_MASK epAddr = { endpointIpv4HostOrder, 0xFFFFFFFFu };
+        const GUID v4Layers[2] = { VV_FWPM_LAYER_ALE_AUTH_CONNECT_V4, VV_FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 };
         UINT8 protos[2] = { IPPROTO_UDP, IPPROTO_TCP };
         const wchar_t *names[2] = { L"VortuVPN Allow VPN Endpoint UDP", L"VortuVPN Allow VPN Endpoint TCP" };
-        const GUID v4Layers[2] = { VV_FWPM_LAYER_ALE_AUTH_CONNECT_V4, VV_FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 };
 
         for (int pIdx = 0; pIdx < 2; pIdx++) {
+            if (endpointProto != 0 && endpointProto != protos[pIdx]) continue;
             FWPM_FILTER_CONDITION0 epConds[3];
             ZeroMemory(epConds, sizeof(epConds));
 
@@ -513,15 +457,49 @@ __declspec(dllexport) int __stdcall vv_wfp_enable_killswitch(
         }
     }
 
-    /* 4. Block all other outbound IPv4 traffic */
+    if (endpointIpv6Bytes != NULL && endpointPort != 0) {
+        FWP_V6_ADDR_AND_MASK epAddr6;
+        ZeroMemory(&epAddr6, sizeof(epAddr6));
+        memcpy(epAddr6.addr, endpointIpv6Bytes, 16);
+        epAddr6.prefixLength = 128;
+        const GUID v6Layers[2] = { VV_FWPM_LAYER_ALE_AUTH_CONNECT_V6, VV_FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6 };
+        UINT8 protos[2] = { IPPROTO_UDP, IPPROTO_TCP };
+        const wchar_t *names6[2] = { L"VortuVPN Allow VPN Endpoint V6 UDP", L"VortuVPN Allow VPN Endpoint V6 TCP" };
+
+        for (int pIdx = 0; pIdx < 2; pIdx++) {
+            if (endpointProto != 0 && endpointProto != protos[pIdx]) continue;
+            FWPM_FILTER_CONDITION0 epConds[3];
+            ZeroMemory(epConds, sizeof(epConds));
+
+            epConds[0].fieldKey = VV_FWPM_CONDITION_IP_REMOTE_ADDRESS;
+            epConds[0].matchType = FWP_MATCH_EQUAL;
+            epConds[0].conditionValue.type = FWP_V6_ADDR_MASK;
+            epConds[0].conditionValue.v6AddrMask = &epAddr6;
+
+            epConds[1].fieldKey = VV_FWPM_CONDITION_IP_PROTOCOL;
+            epConds[1].matchType = FWP_MATCH_EQUAL;
+            epConds[1].conditionValue.type = FWP_UINT8;
+            epConds[1].conditionValue.uint8 = protos[pIdx];
+
+            epConds[2].fieldKey = VV_FWPM_CONDITION_IP_REMOTE_PORT;
+            epConds[2].matchType = FWP_MATCH_EQUAL;
+            epConds[2].conditionValue.type = FWP_UINT16;
+            epConds[2].conditionValue.uint16 = endpointPort;
+
+            status = add_filter_on_layers(engine, names6[pIdx], v6Layers, 2, FWP_ACTION_PERMIT, 12, epConds, 3);
+            if (status != ERROR_SUCCESS) goto abort_tx;
+        }
+    }
+
+    /* 4. Block all other outbound & inbound non-tunnel IPv4 traffic */
     {
-        const GUID l4 = VV_FWPM_LAYER_ALE_AUTH_CONNECT_V4;
-        status = add_filter_on_layers(engine, L"VortuVPN Block Non-Tunnel IPv4", &l4, 1, FWP_ACTION_BLOCK, 0, NULL, 0);
+        const GUID v4BlockLayers[2] = { VV_FWPM_LAYER_ALE_AUTH_CONNECT_V4, VV_FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 };
+        status = add_filter_on_layers(engine, L"VortuVPN Block Non-Tunnel IPv4", v4BlockLayers, 2, FWP_ACTION_BLOCK, 0, NULL, 0);
         if (status != ERROR_SUCCESS) goto abort_tx;
     }
 
-    /* 5. Permit IPv6 Loopback (::1) and block all external IPv6 leaks */
-    {
+    /* 5. Permit IPv6 Loopback (::1) and optionally block all external IPv6 leaks */
+    if (blockIpv6 != 0) {
         FWP_V6_ADDR_AND_MASK v6Loop;
         ZeroMemory(&v6Loop, sizeof(v6Loop));
         v6Loop.addr[15] = 1;
@@ -534,11 +512,11 @@ __declspec(dllexport) int __stdcall vv_wfp_enable_killswitch(
         v6Cond.conditionValue.type = FWP_V6_ADDR_MASK;
         v6Cond.conditionValue.v6AddrMask = &v6Loop;
 
-        const GUID l6a = VV_FWPM_LAYER_ALE_AUTH_CONNECT_V6;
-        status = add_filter_on_layers(engine, L"VortuVPN Allow IPv6 Loopback", &l6a, 1, FWP_ACTION_PERMIT, 14, &v6Cond, 1);
+        const GUID v6Layers[2] = { VV_FWPM_LAYER_ALE_AUTH_CONNECT_V6, VV_FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6 };
+        status = add_filter_on_layers(engine, L"VortuVPN Allow IPv6 Loopback", v6Layers, 2, FWP_ACTION_PERMIT, 14, &v6Cond, 1);
         if (status != ERROR_SUCCESS) goto abort_tx;
 
-        status = add_filter_on_layers(engine, L"VortuVPN Block Non-Tunnel IPv6", &l6a, 1, FWP_ACTION_BLOCK, 0, NULL, 0);
+        status = add_filter_on_layers(engine, L"VortuVPN Block Non-Tunnel IPv6", v6Layers, 2, FWP_ACTION_BLOCK, 0, NULL, 0);
         if (status != ERROR_SUCCESS) goto abort_tx;
     }
 
@@ -556,6 +534,27 @@ abort_tx:
     return (int)status;
 }
 
+__declspec(dllexport) int __stdcall vv_wfp_enable_killswitch(
+    uint32_t endpointIpv4HostOrder,
+    uint16_t endpointPort,
+    uint64_t tunLuid,
+    int allowLan
+) {
+    return enable_killswitch_impl(endpointIpv4HostOrder, NULL, endpointPort, 0, tunLuid, allowLan, 1);
+}
+
+__declspec(dllexport) int __stdcall vv_wfp_enable_killswitch_ex(
+    uint32_t endpointIpv4HostOrder,
+    const uint8_t *endpointIpv6Bytes,
+    uint16_t endpointPort,
+    uint8_t endpointProto,
+    uint64_t tunLuid,
+    int allowLan,
+    int blockIpv6
+) {
+    return enable_killswitch_impl(endpointIpv4HostOrder, endpointIpv6Bytes, endpointPort, endpointProto, tunLuid, allowLan, blockIpv6);
+}
+
 static DWORD apply_app_list_blocked(HANDLE engine, const wchar_t *semiPaths, int *appliedCount) {
     if (semiPaths == NULL || semiPaths[0] == L'\0') return ERROR_SUCCESS;
     const GUID allLayers[4] = {
@@ -564,12 +563,15 @@ static DWORD apply_app_list_blocked(HANDLE engine, const wchar_t *semiPaths, int
         VV_FWPM_LAYER_ALE_AUTH_CONNECT_V6,
         VV_FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6
     };
+    wchar_t *pathBuf = (wchar_t *)malloc(VV_MAX_APP_PATH * sizeof(wchar_t));
+    if (pathBuf == NULL) return ERROR_OUTOFMEMORY;
+
     const wchar_t *cur = semiPaths;
+    DWORD err = ERROR_SUCCESS;
     while (*cur != L'\0') {
         const wchar_t *sep = wcschr(cur, L';');
         size_t len = (sep != NULL) ? (size_t)(sep - cur) : wcslen(cur);
-        if (len > 0 && len < MAX_PATH) {
-            wchar_t pathBuf[MAX_PATH];
+        if (len > 0 && len < VV_MAX_APP_PATH) {
             wmemcpy(pathBuf, cur, len);
             pathBuf[len] = L'\0';
             if (!is_protected_system_exe(pathBuf)) {
@@ -593,7 +595,10 @@ static DWORD apply_app_list_blocked(HANDLE engine, const wchar_t *semiPaths, int
                         &cond, 1
                     );
                     FwpmFreeMemory0((void **)&appBlob);
-                    if (st != ERROR_SUCCESS) return st;
+                    if (st != ERROR_SUCCESS) {
+                        err = st;
+                        break;
+                    }
                     (*appliedCount)++;
                 }
             }
@@ -601,7 +606,8 @@ static DWORD apply_app_list_blocked(HANDLE engine, const wchar_t *semiPaths, int
         if (sep == NULL) break;
         cur = sep + 1;
     }
-    return ERROR_SUCCESS;
+    free(pathBuf);
+    return err;
 }
 
 static DWORD apply_app_list_vpn_only(
@@ -618,18 +624,61 @@ static DWORD apply_app_list_vpn_only(
         VV_FWPM_LAYER_ALE_AUTH_CONNECT_V6,
         VV_FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6
     };
+    const GUID connectLayers[2] = {
+        VV_FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        VV_FWPM_LAYER_ALE_AUTH_CONNECT_V6
+    };
+    wchar_t *pathBuf = (wchar_t *)malloc(VV_MAX_APP_PATH * sizeof(wchar_t));
+    if (pathBuf == NULL) return ERROR_OUTOFMEMORY;
+
     const wchar_t *cur = semiPaths;
+    DWORD err = ERROR_SUCCESS;
     while (*cur != L'\0') {
         const wchar_t *sep = wcschr(cur, L';');
         size_t len = (sep != NULL) ? (size_t)(sep - cur) : wcslen(cur);
-        if (len > 0 && len < MAX_PATH) {
-            wchar_t pathBuf[MAX_PATH];
+        if (len > 0 && len < VV_MAX_APP_PATH) {
             wmemcpy(pathBuf, cur, len);
             pathBuf[len] = L'\0';
             if (!is_protected_system_exe(pathBuf)) {
                 FWP_BYTE_BLOB *appBlob = NULL;
                 if (FwpmGetAppIdFromFileName0(pathBuf, &appBlob) == ERROR_SUCCESS && appBlob != NULL) {
-                    /* Permit loopback so local browser-to-127.0.0.1 proxy still functions cleanly */
+                    /* When VPN is disconnected, block loopback access to local proxy port 10808 so VPN-Only apps cannot leak via direct proxy route. */
+                    if (vpnConnected == 0) {
+                        FWPM_FILTER_CONDITION0 pxConds[3];
+                        ZeroMemory(pxConds, sizeof(pxConds));
+                        pxConds[0].fieldKey = VV_FWPM_CONDITION_ALE_APP_ID;
+                        pxConds[0].matchType = FWP_MATCH_EQUAL;
+                        pxConds[0].conditionValue.type = FWP_BYTE_BLOB_TYPE;
+                        pxConds[0].conditionValue.byteBlob = appBlob;
+
+                        pxConds[1].fieldKey = VV_FWPM_CONDITION_FLAGS;
+                        pxConds[1].matchType = FWP_MATCH_FLAGS_ALL_SET;
+                        pxConds[1].conditionValue.type = FWP_UINT32;
+                        pxConds[1].conditionValue.uint32 = FWP_CONDITION_FLAG_IS_LOOPBACK;
+
+                        pxConds[2].fieldKey = VV_FWPM_CONDITION_IP_REMOTE_PORT;
+                        pxConds[2].matchType = FWP_MATCH_EQUAL;
+                        pxConds[2].conditionValue.type = FWP_UINT16;
+                        pxConds[2].conditionValue.uint16 = VV_LOCAL_PROXY_PORT;
+
+                        DWORD stPx = add_filter_on_layers_sublayer(
+                            engine,
+                            &VV_WFP_APPGUARD_PROVIDER_GUID,
+                            &VV_WFP_APPGUARD_SUBLAYER_GUID,
+                            L"VortuVPN AppGuard VPN-Only Block Offline Proxy",
+                            connectLayers, 2,
+                            FWP_ACTION_BLOCK,
+                            15,
+                            pxConds, 3
+                        );
+                        if (stPx != ERROR_SUCCESS) {
+                            FwpmFreeMemory0((void **)&appBlob);
+                            err = stPx;
+                            break;
+                        }
+                    }
+
+                    /* Permit loopback (except offline proxy port blocked above at weight 15) */
                     FWPM_FILTER_CONDITION0 lbConds[2];
                     ZeroMemory(lbConds, sizeof(lbConds));
                     lbConds[0].fieldKey = VV_FWPM_CONDITION_ALE_APP_ID;
@@ -654,7 +703,8 @@ static DWORD apply_app_list_vpn_only(
                     );
                     if (st != ERROR_SUCCESS) {
                         FwpmFreeMemory0((void **)&appBlob);
-                        return st;
+                        err = st;
+                        break;
                     }
 
                     if (vpnConnected != 0 && tunLuid != 0) {
@@ -683,7 +733,8 @@ static DWORD apply_app_list_vpn_only(
                         );
                         if (st != ERROR_SUCCESS) {
                             FwpmFreeMemory0((void **)&appBlob);
-                            return st;
+                            err = st;
+                            break;
                         }
                     }
 
@@ -705,7 +756,10 @@ static DWORD apply_app_list_vpn_only(
                         &blkCond, 1
                     );
                     FwpmFreeMemory0((void **)&appBlob);
-                    if (st != ERROR_SUCCESS) return st;
+                    if (st != ERROR_SUCCESS) {
+                        err = st;
+                        break;
+                    }
                     (*appliedCount)++;
                 }
             }
@@ -713,7 +767,8 @@ static DWORD apply_app_list_vpn_only(
         if (sep == NULL) break;
         cur = sep + 1;
     }
-    return ERROR_SUCCESS;
+    free(pathBuf);
+    return err;
 }
 
 __declspec(dllexport) int __stdcall vv_wfp_apply_app_guard(
@@ -788,12 +843,14 @@ __declspec(dllexport) int __stdcall vv_wfp_apply_app_guard(
     if (status != ERROR_SUCCESS) goto abort_ag;
 
     g_appguard_session = engine;
+    g_appguard_cached_count = appliedCount;
     unlock_wfp();
     return ERROR_SUCCESS;
 
 abort_ag:
     FwpmTransactionAbort0(engine);
     FwpmEngineClose0(engine);
+    g_appguard_cached_count = 0;
     unlock_wfp();
     return (int)status;
 }

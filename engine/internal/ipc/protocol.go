@@ -79,6 +79,7 @@ type TunnelStatus struct {
 	ProxyTxBytes        uint64   `json:"proxy_tx_bytes"`
 	BypassDomains       []string `json:"bypass_domains,omitempty"`
 	LastError           string   `json:"last_error,omitempty"`
+	BridgeTokenRequired bool     `json:"bridge_token_required,omitempty"`
 }
 
 // KeyPairResult returns base64-encoded WireGuard Curve25519 keys.

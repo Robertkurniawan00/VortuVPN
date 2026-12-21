@@ -15,7 +15,6 @@ public sealed class TunnelManager : IAsyncDisposable
 
     private Process? _coreProcess;
     private bool _launchedOwnedProcess;
-    private bool _firewallFallbackArmed;
 
     public event Action<string>? LogReceived;
     public CoreIpcClient Ipc => _ipc;
@@ -157,9 +156,10 @@ public sealed class TunnelManager : IAsyncDisposable
         bool isAdmin = Win32Network.IsRunningElevated();
         if (requireTunnelPrivileges && !isAdmin)
         {
-            Log("Requesting UAC elevation to ensure VortuVPNCore background service (LocalSystem) is active...");
+            Log("Requesting UAC elevation to install & start VortuVPNCore background service (single prompt)...");
             try
             {
+                // service install creates, configures recovery, AND starts the service in a single UAC prompt.
                 var psiInstall = new ProcessStartInfo
                 {
                     FileName = _coreExePath,
@@ -170,19 +170,12 @@ public sealed class TunnelManager : IAsyncDisposable
                     WindowStyle = ProcessWindowStyle.Hidden
                 };
                 using var pInstall = Process.Start(psiInstall);
-                pInstall?.WaitForExit(6000);
-
-                var psiStart = new ProcessStartInfo
+                if (pInstall is not null)
                 {
-                    FileName = _coreExePath,
-                    Arguments = "service start",
-                    WorkingDirectory = Path.GetDirectoryName(_coreExePath) ?? AppContext.BaseDirectory,
-                    UseShellExecute = true,
-                    Verb = "runas",
-                    WindowStyle = ProcessWindowStyle.Hidden
-                };
-                using var pStart = Process.Start(psiStart);
-                pStart?.WaitForExit(6000);
+                    using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    waitCts.CancelAfter(TimeSpan.FromSeconds(15));
+                    try { await pInstall.WaitForExitAsync(waitCts.Token).ConfigureAwait(false); } catch { }
+                }
 
                 if (await WaitForPipeAsync(ct).ConfigureAwait(false))
                 {
@@ -256,6 +249,8 @@ public sealed class TunnelManager : IAsyncDisposable
         IEnumerable<string>? blockedApps = null,
         IEnumerable<string>? vpnOnlyApps = null,
         IEnumerable<string>? customBlockedDomains = null,
+        IEnumerable<string>? allowlistDomains = null,
+        ShieldCategoriesDto? shieldCategories = null,
         CancellationToken ct = default)
     {
         await EnsureCoreRunningAsync(requireTunnelPrivileges: true, ct).ConfigureAwait(false);
@@ -263,7 +258,7 @@ public sealed class TunnelManager : IAsyncDisposable
 
         try
         {
-            await _ipc.SetShieldAsync(threatShieldEnabled, customBlockedDomains ?? [], ct).ConfigureAwait(false);
+            await _ipc.SetShieldAsync(threatShieldEnabled, customBlockedDomains ?? [], allowlistDomains, shieldCategories, ct).ConfigureAwait(false);
             if (blockedApps is not null || vpnOnlyApps is not null)
             {
                 await _ipc.SetAppGuardAsync(blockedApps ?? [], vpnOnlyApps ?? [], ct).ConfigureAwait(false);
@@ -277,8 +272,17 @@ public sealed class TunnelManager : IAsyncDisposable
         var status = await _ipc.ConnectAsync(profile, enableKillSwitch, "VortuVPN0", threatShieldEnabled, ct).ConfigureAwait(false);
         if (string.Equals(status.State, "Connected", StringComparison.OrdinalIgnoreCase))
         {
+            if (enableKillSwitch && !status.WfpKillSwitchActive)
+            {
+                // Fail-closed safety: never report Connected when Kill-Switch was requested but WFP is not armed.
+                await _ipc.DisconnectAsync(ct).ConfigureAwait(false);
+                ActiveProfile = null;
+                DesiredConnected = false;
+                throw new InvalidOperationException("Kernel WFP Kill-Switch could not be armed (fail-closed). Ensure VortuVPN.Wfp.dll is present.");
+            }
             ActiveProfile = profile;
             DesiredConnected = true;
+            profile.LastConnectedUtc = DateTime.UtcNow;
         }
         else
         {
@@ -288,44 +292,18 @@ public sealed class TunnelManager : IAsyncDisposable
 
         if (enableKillSwitch && status.WfpKillSwitchActive)
         {
-            Log("Kernel WFP Kill-Switch armed by vortuvpn-core (IPv4 + IPv6 leak protection active).");
-        }
-        else if (enableKillSwitch && !status.WfpKillSwitchActive && Win32Network.IsRunningElevated() && !string.IsNullOrWhiteSpace(status.EndpointResolvedIp))
-        {
-            int fallbackPort = profile.IsOpenVpn ? 1194 : 51820;
-            int port = ParsePort(profile.Endpoint, fallbackPort);
-            string proto = (profile.IsOpenVpn && OpenVpnConfigParser.IsTcp(profile.OvpnConfig)) ? "TCP" : "UDP";
-            string effectiveCidr = string.IsNullOrWhiteSpace(status.TunnelIpv4) ? profile.AddressCidr : status.TunnelIpv4;
-            await Win32Network.EnableFirewallFallbackAsync(status.EndpointResolvedIp, port, ToHostCidr(effectiveCidr), proto, ct).ConfigureAwait(false);
-            _firewallFallbackArmed = true;
-            Log($"Firewall fallback Kill-Switch armed ({status.EndpointResolvedIp}:{port}/{proto}).");
-        }
-        else if (enableKillSwitch && !status.WfpKillSwitchActive)
-        {
-            Log("[warn] WFP Kill-Switch could not be armed on this session; ensure VortuVPN.Wfp.dll is present and core runs elevated/service.");
+            Log("Kernel WFP Kill-Switch armed by vortuvpn-core (fail-closed IPv4 + IPv6 leak protection active).");
         }
 
         return status;
     }
 
-    public async Task<TunnelStatus> DisconnectAsync(CancellationToken ct = default)
+    public Task<TunnelStatus> DisconnectAsync(CancellationToken ct = default)
     {
         DesiredConnected = false;
         ActiveProfile = null;
         Log("Disconnecting tunnel...");
-
-        try
-        {
-            return await _ipc.DisconnectAsync(ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            if (_firewallFallbackArmed)
-            {
-                await Win32Network.DisableFirewallFallbackAsync(ct).ConfigureAwait(false);
-                _firewallFallbackArmed = false;
-            }
-        }
+        return _ipc.DisconnectAsync(ct);
     }
 
     public async Task<TunnelStatus?> TryPollTelemetryAsync(CancellationToken ct = default)
@@ -549,11 +527,6 @@ public sealed class TunnelManager : IAsyncDisposable
         using var disposeCts = new CancellationTokenSource(TimeSpan.FromSeconds(1.8));
         try
         {
-            if (_firewallFallbackArmed)
-            {
-                await Win32Network.DisableFirewallFallbackAsync(disposeCts.Token).ConfigureAwait(false);
-                _firewallFallbackArmed = false;
-            }
             if (await IsPipeReachableAsync(disposeCts.Token).ConfigureAwait(false))
             {
                 var st = await _ipc.GetStatusAsync(disposeCts.Token).ConfigureAwait(false);

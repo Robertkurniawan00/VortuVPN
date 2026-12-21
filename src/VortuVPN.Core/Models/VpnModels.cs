@@ -10,6 +10,7 @@ public sealed class VpnProfile : INotifyPropertyChanged
     private string _countryCode = string.Empty;
     private string _endpoint = string.Empty;
     private double? _lastLatencyMs;
+    private bool _isFavorite;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -89,6 +90,25 @@ public sealed class VpnProfile : INotifyPropertyChanged
     [JsonIgnore]
     public string ProtocolBadge => IsOpenVpn ? "OVPN" : "WG";
 
+    public bool IsFavorite
+    {
+        get => _isFavorite;
+        set
+        {
+            if (_isFavorite != value)
+            {
+                _isFavorite = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(FavoriteGlyph));
+            }
+        }
+    }
+
+    [JsonIgnore]
+    public string FavoriteGlyph => IsFavorite ? "★" : "☆";
+
+    public DateTime? LastConnectedUtc { get; set; }
+
     public double? LastLatencyMs
     {
         get => _lastLatencyMs;
@@ -112,7 +132,7 @@ public sealed class VpnProfile : INotifyPropertyChanged
     private static readonly (string Code, string[] Tokens)[] CountryKeywordRules =
     [
         ("sg", ["singapore", " sin", "-sg", "_sg", "sg-", "sg_"]),
-        ("id", ["indonesia", "jakarta", " cgk", "-id", "_id", "id_", "vortuvpn"]),
+        ("id", ["indonesia", "jakarta", " cgk", "-id", "_id", "id_"]),
         ("jp", ["japan", "tokyo", "osaka", " nrt", "-jp", "_jp", "jp-", "jp_"]),
         ("kr", ["korea", "seoul", " icn", "-kr", "_kr", "kr-", "kr_"]),
         ("ru", ["russia", "moscow", "russian", " pskov", "-ru", "_ru", "ru-", "ru_"]),
@@ -352,6 +372,21 @@ public sealed class BlockedEventItem
     public long TimestampUnix { get; set; }
 }
 
+public sealed class ShieldCategoriesDto
+{
+    [JsonPropertyName("ads")]
+    public bool Ads { get; set; } = true;
+
+    [JsonPropertyName("trackers")]
+    public bool Trackers { get; set; } = true;
+
+    [JsonPropertyName("telemetry")]
+    public bool Telemetry { get; set; } = true;
+
+    [JsonPropertyName("malware")]
+    public bool Malware { get; set; } = true;
+}
+
 public sealed class ShieldStatsResult
 {
     [JsonPropertyName("enabled")]
@@ -363,11 +398,20 @@ public sealed class ShieldStatsResult
     [JsonPropertyName("custom_rule_count")]
     public int CustomRuleCount { get; set; }
 
+    [JsonPropertyName("allowlist_count")]
+    public int AllowlistCount { get; set; }
+
     [JsonPropertyName("blocked_hits")]
     public ulong BlockedHits { get; set; }
 
+    [JsonPropertyName("categories")]
+    public ShieldCategoriesDto? Categories { get; set; }
+
     [JsonPropertyName("custom_domains")]
     public List<string>? CustomDomains { get; set; }
+
+    [JsonPropertyName("allowlist_domains")]
+    public List<string>? AllowlistDomains { get; set; }
 
     [JsonPropertyName("recent_blocked")]
     public List<BlockedEventItem>? RecentBlocked { get; set; }

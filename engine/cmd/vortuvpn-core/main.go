@@ -5,6 +5,9 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -52,6 +55,9 @@ type Engine struct {
 	isElevated         bool
 	externalDisconnect bool
 	allowLan           bool
+	blockIpv6Leaks     bool
+	endpointProto      uint8
+	bridgeToken        string
 	bypassDomains      []string
 	blockedExes        []string
 	vpnOnlyExes        []string
@@ -80,14 +86,48 @@ type Engine struct {
 
 func NewEngine(isService bool) *Engine {
 	elevated := isService || windows.GetCurrentProcessToken().IsElevated()
+	var tokBytes [24]byte
+	_, _ = rand.Read(tokBytes[:])
 	return &Engine{
 		state:            "Disconnected",
 		adapterName:      "VortuVPN0",
 		runningAsService: isService,
 		isElevated:       elevated,
 		allowLan:         true,
+		blockIpv6Leaks:   true,
+		bridgeToken:      hex.EncodeToString(tokBytes[:]),
 		shield:           shield.NewBlocklist(),
 	}
+}
+
+func (e *Engine) GetBridgeToken() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.bridgeToken
+}
+
+func (e *Engine) RotateBridgeToken() string {
+	var tokBytes [24]byte
+	_, _ = rand.Read(tokBytes[:])
+	next := hex.EncodeToString(tokBytes[:])
+	e.mu.Lock()
+	e.bridgeToken = next
+	e.mu.Unlock()
+	return next
+}
+
+func (e *Engine) ValidateBridgeToken(provided string) bool {
+	trimmed := strings.TrimSpace(provided)
+	if trimmed == "" {
+		return false
+	}
+	e.mu.Lock()
+	expected := e.bridgeToken
+	e.mu.Unlock()
+	if len(trimmed) != len(expected) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(trimmed), []byte(expected)) == 1
 }
 
 func resolveBypassDomainCIDRs(domains []string) []string {
@@ -125,16 +165,23 @@ func resolveBypassDomainCIDRs(domains []string) []string {
 
 const warpKnownPublicKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
 
-func waitForHandshake(dev *device.Device, timeout time.Duration) bool {
+func waitForHandshakeCtx(ctx context.Context, dev *device.Device, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
 		if raw, err := dev.IpcGet(); err == nil {
 			st := wg.ParseUAPIStats(raw)
 			if st.LastHandshakeUnix > 0 {
 				return true
 			}
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	return false
 }
@@ -164,6 +211,7 @@ func (e *Engine) Connect(cfg ipc.ConnectConfig) (ipc.TunnelStatus, error) {
 	}
 
 	e.allowLan = cfg.BypassLan
+	e.blockIpv6Leaks = cfg.BlockIPv6Leaks
 	if e.localProxy != nil {
 		e.localProxy.SetAllowLAN(cfg.BypassLan)
 	}
@@ -276,13 +324,26 @@ func (e *Engine) Connect(cfg ipc.ConnectConfig) (ipc.TunnelStatus, error) {
 
 	finalEndpoint := cfg.Endpoint
 	// Verify real WireGuard Noise_IK handshake BEFORE hijacking Windows default routes.
-	if !waitForHandshake(wgDev, 2800*time.Millisecond) {
+	if !waitForHandshakeCtx(ctx, wgDev, 2800*time.Millisecond) {
+		if ctx.Err() != nil {
+			wgDev.Close()
+			_ = tunDev.Close()
+			e.mu.Lock()
+			e.state = "Disconnected"
+			e.lastError = "connection cancelled"
+			st := e.statusLocked()
+			e.mu.Unlock()
+			return st, fmt.Errorf("connection cancelled")
+		}
 		isWarp := cfg.PeerPublicKey == warpKnownPublicKey && strings.TrimSpace(cfg.ObfsKey) == ""
 		failoverOK := false
 		if isWarp {
 			log.Printf("WARP endpoint %s did not reply to handshake; scanning working Cloudflare ingress...", epIPPort)
-			cands := wg.ScanWorkingWarpEndpoints(cfg.PrivateKey, cfg.PeerPublicKey, []string{cfg.Endpoint}, 5)
+			cands := wg.ScanWorkingWarpEndpointsCtx(ctx, cfg.PrivateKey, cfg.PeerPublicKey, []string{cfg.Endpoint}, 5)
 			for _, cand := range cands {
+				if ctx.Err() != nil {
+					break
+				}
 				newEP := cand.Endpoint
 				newIP, newIPPort, rErr := wg.ResolveEndpoint(newEP)
 				if rErr != nil {
@@ -299,7 +360,7 @@ func (e *Engine) Connect(cfg ipc.ConnectConfig) (ipc.TunnelStatus, error) {
 				if uErr != nil || wgDev.IpcSet(newUapi) != nil {
 					continue
 				}
-				if waitForHandshake(wgDev, 2600*time.Millisecond) {
+				if waitForHandshakeCtx(ctx, wgDev, 2600*time.Millisecond) {
 					log.Printf("Auto-failover handshake succeeded via %s (%.1f ms)", newIPPort, cand.LatencyMs)
 					epIP = newIP
 					epIPPort = newIPPort
@@ -313,8 +374,13 @@ func (e *Engine) Connect(cfg ipc.ConnectConfig) (ipc.TunnelStatus, error) {
 			wgDev.Close()
 			_ = tunDev.Close()
 			e.mu.Lock()
-			e.state = "Error"
-			e.lastError = fmt.Sprintf("handshake timed out with %s (0 rx from peer; UDP blocked or server unreachable)", epIPPort)
+			if ctx.Err() != nil {
+				e.state = "Disconnected"
+				e.lastError = "connection cancelled"
+			} else {
+				e.state = "Error"
+				e.lastError = fmt.Sprintf("handshake timed out with %s (0 rx from peer; UDP blocked or server unreachable)", epIPPort)
+			}
 			st := e.statusLocked()
 			e.mu.Unlock()
 			return st, fmt.Errorf("%s", st.LastError)
@@ -355,15 +421,26 @@ func (e *Engine) Connect(cfg ipc.ConnectConfig) (ipc.TunnelStatus, error) {
 	e.mu.Lock()
 	e.endpoint = finalEndpoint
 	e.endpointResolvedIP = epIP
+	e.endpointProto = 17 // UDP (WireGuard)
 	e.tunLUID = nativeTun.LUID()
 
 	if cfg.KillSwitch {
 		epPort := parseEndpointPort(epIPPort, 51820)
-		if err := wfp.EnableKillSwitch(epIP, epPort, e.tunLUID, e.allowLan); err != nil {
-			log.Printf("WFP kill-switch warning (fallback to netsh available in client): %v", err)
-		} else {
-			log.Printf("Native C WFP Kill-Switch armed (endpoint=%s:%d, tunLUID=%d, allowLan=%v)", epIP, epPort, e.tunLUID, e.allowLan)
+		if err := wfp.EnableKillSwitchEx(epIP, epPort, 17, e.tunLUID, e.allowLan, e.blockIpv6Leaks); err != nil {
+			// Fail-closed: never leave tunnel marked Connected with Kill-Switch requested but unarmed.
+			e.stopDnsProxyLocked()
+			netState.Cleanup()
+			wgDev.Close()
+			_ = tunDev.Close()
+			e.tunLUID = 0
+			e.endpointResolvedIP = ""
+			e.state = "Error"
+			e.lastError = fmt.Sprintf("kill-switch failed to arm (fail-closed): %v", err)
+			st := e.statusLocked()
+			e.mu.Unlock()
+			return st, fmt.Errorf("%s", st.LastError)
 		}
+		log.Printf("Native C WFP Kill-Switch armed (endpoint=%s:%d/UDP, tunLUID=%d, allowLan=%v, blockIPv6=%v)", epIP, epPort, e.tunLUID, e.allowLan, e.blockIpv6Leaks)
 	} else {
 		_ = wfp.DisableKillSwitch()
 	}
@@ -443,13 +520,17 @@ func (e *Engine) connectOpenVpn(ctx context.Context, cfg ipc.ConnectConfig) (ipc
 
 	rStats := runner.Stats()
 	tunLuid := runner.TunLUID()
+	_, isTcp := parseOvpnEndpointAndProto(cfg.OvpnConfig)
+	ovpnProto := uint8(17) // UDP
+	if isTcp {
+		ovpnProto = 6 // TCP
+	}
 
 	e.mu.Lock()
-
 	e.ovpnRunner = runner
-	e.state = "Connected"
 	e.tunnelIPv4 = rStats.TunnelIPv4
 	e.endpointResolvedIP = rStats.RemoteIP
+	e.endpointProto = ovpnProto
 	e.tunLUID = tunLuid
 	e.connectedSinceUnix = rStats.ConnectedSinceUnix
 	if e.connectedSinceUnix == 0 {
@@ -458,8 +539,13 @@ func (e *Engine) connectOpenVpn(ctx context.Context, cfg ipc.ConnectConfig) (ipc
 
 	if cfg.KillSwitch && e.endpointResolvedIP != "" && e.tunLUID != 0 {
 		epPort := parseEndpointPort(cfg.Endpoint, 1194)
-		if kErr := wfp.EnableKillSwitch(e.endpointResolvedIP, epPort, e.tunLUID, e.allowLan); kErr != nil {
-			log.Printf("OpenVPN WFP kill-switch warning: %v", kErr)
+		if kErr := wfp.EnableKillSwitchEx(e.endpointResolvedIP, epPort, ovpnProto, e.tunLUID, e.allowLan, e.blockIpv6Leaks); kErr != nil {
+			e.disconnectLocked()
+			e.state = "Error"
+			e.lastError = fmt.Sprintf("OpenVPN kill-switch failed to arm (fail-closed): %v", kErr)
+			errSt := e.statusLocked()
+			e.mu.Unlock()
+			return errSt, fmt.Errorf("%s", errSt.LastError)
 		}
 	} else {
 		_ = wfp.DisableKillSwitch()
@@ -470,12 +556,10 @@ func (e *Engine) connectOpenVpn(ctx context.Context, cfg ipc.ConnectConfig) (ipc
 			log.Printf("OpenVPN App Guard WFP warning: %v", agErr)
 		}
 	}
-
-	st := e.statusLocked()
 	e.mu.Unlock()
 
-	// Verify real data-plane internet egress over the OpenVPN tunnel so zombie relays
-	// (TLS connected, 0 outbound internet) are rejected and auto-replaced immediately.
+	// Verify real data-plane internet egress BEFORE transitioning state to Connected,
+	// so zombie relays never briefly flash as Connected in the UI or extension.
 	if err := verifyTunnelDataPlane(ctx, 4*time.Second); err != nil {
 		e.mu.Lock()
 		e.disconnectLocked()
@@ -486,6 +570,10 @@ func (e *Engine) connectOpenVpn(ctx context.Context, cfg ipc.ConnectConfig) (ipc
 		return errSt, err
 	}
 
+	e.mu.Lock()
+	e.state = "Connected"
+	st := e.statusLocked()
+	e.mu.Unlock()
 	return st, nil
 }
 
@@ -607,7 +695,7 @@ func (e *Engine) SetBypassLan(allow bool) (ipc.TunnelStatus, error) {
 			fallbackPort = 1194
 		}
 		epPort := parseEndpointPort(e.endpoint, fallbackPort)
-		if err := wfp.EnableKillSwitch(e.endpointResolvedIP, epPort, e.tunLUID, e.allowLan); err != nil {
+		if err := wfp.EnableKillSwitchEx(e.endpointResolvedIP, epPort, e.endpointProto, e.tunLUID, e.allowLan, e.blockIpv6Leaks); err != nil {
 			return e.statusLocked(), err
 		}
 	}
@@ -631,7 +719,7 @@ func (e *Engine) SetKillSwitch(enable bool) (ipc.TunnelStatus, error) {
 		fallbackPort = 1194
 	}
 	epPort := parseEndpointPort(e.endpoint, fallbackPort)
-	err := wfp.EnableKillSwitch(e.endpointResolvedIP, epPort, e.tunLUID, e.allowLan)
+	err := wfp.EnableKillSwitchEx(e.endpointResolvedIP, epPort, e.endpointProto, e.tunLUID, e.allowLan, e.blockIpv6Leaks)
 	return e.statusLocked(), err
 }
 
@@ -726,6 +814,7 @@ func (e *Engine) statusLocked() ipc.TunnelStatus {
 		RequestedProfileID:  e.requestedProfileID,
 		BypassDomains:       append([]string(nil), e.bypassDomains...),
 		LastError:           e.lastError,
+		BridgeTokenRequired: true,
 	}
 
 	if e.localProxy != nil {
@@ -738,7 +827,10 @@ func (e *Engine) statusLocked() ipc.TunnelStatus {
 
 	if e.ovpnRunner != nil {
 		ost := e.ovpnRunner.Stats()
-		st.State = ost.State
+		// Keep Connecting state while data-plane verification runs post-handshake
+		if e.state == "Connected" || ost.State != "Connected" {
+			st.State = ost.State
+		}
 		st.RxBytes = ost.RxBytes
 		st.TxBytes = ost.TxBytes
 		st.RxBps = ost.RxBps
@@ -848,13 +940,28 @@ func startExtensionBridge(engine *Engine) *http.Server {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-VortuVPN-Extension")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-VortuVPN-Extension, X-VortuVPN-Token")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
 			next(w, r)
 		}
+	}
+
+	requireBridgeAuth := func(w http.ResponseWriter, r *http.Request) bool {
+		tok := r.Header.Get("X-VortuVPN-Token")
+		if engine.ValidateBridgeToken(tok) {
+			return true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":            false,
+			"auth_required": true,
+			"error":         "Invalid or missing pairing token. Copy the Extension Pairing Token from VortuVPN Desktop -> Settings.",
+		})
+		return false
 	}
 
 	mux.HandleFunc("/api/status", wrap(func(w http.ResponseWriter, r *http.Request) {
@@ -867,9 +974,7 @@ func startExtensionBridge(engine *Engine) *http.Server {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		origin := r.Header.Get("Origin")
-		if origin == "" && r.Header.Get("X-VortuVPN-Extension") != "1" {
-			http.Error(w, "missing extension header", http.StatusForbidden)
+		if !requireBridgeAuth(w, r) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -894,14 +999,14 @@ func startExtensionBridge(engine *Engine) *http.Server {
 
 	mux.HandleFunc("/api/shield", wrap(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
-			origin := r.Header.Get("Origin")
-			if origin == "" && r.Header.Get("X-VortuVPN-Extension") != "1" {
-				http.Error(w, "missing extension header", http.StatusForbidden)
+			if !requireBridgeAuth(w, r) {
 				return
 			}
 			var body struct {
-				Enabled       *bool    `json:"enabled"`
-				CustomDomains []string `json:"custom_domains"`
+				Enabled          *bool              `json:"enabled"`
+				CustomDomains    []string           `json:"custom_domains"`
+				AllowlistDomains []string           `json:"allowlist_domains"`
+				Categories       *shield.Categories `json:"categories"`
 			}
 			if err := json.NewDecoder(io.LimitReader(r.Body, 65536)).Decode(&body); err == nil && engine.shield != nil {
 				if body.Enabled != nil {
@@ -909,6 +1014,12 @@ func startExtensionBridge(engine *Engine) *http.Server {
 				}
 				if body.CustomDomains != nil {
 					engine.shield.SetCustomDomains(body.CustomDomains)
+				}
+				if body.AllowlistDomains != nil {
+					engine.shield.SetAllowlistDomains(body.AllowlistDomains)
+				}
+				if body.Categories != nil {
+					engine.shield.SetCategories(*body.Categories)
 				}
 			}
 		}
@@ -945,9 +1056,7 @@ func startExtensionBridge(engine *Engine) *http.Server {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		origin := r.Header.Get("Origin")
-		if origin == "" && r.Header.Get("X-VortuVPN-Extension") != "1" {
-			http.Error(w, "missing extension header", http.StatusForbidden)
+		if !requireBridgeAuth(w, r) {
 			return
 		}
 		var body struct {
@@ -1034,7 +1143,7 @@ func startExtensionBridge(engine *Engine) *http.Server {
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      35 * time.Second,
+		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
 	go func() {
@@ -1067,9 +1176,9 @@ func runDaemon(isService bool, externalStop <-chan struct{}) {
 	bridgeSrv := startExtensionBridge(engine)
 	defer bridgeSrv.Close()
 
-	// Allow SYSTEM, Builtin Administrators, and Authenticated Users (for non-admin WPF GUI)
+	// Allow SYSTEM & Builtin Administrators full access; grant Authenticated Users read/write only (no DACL/owner takeover).
 	pipeCfg := &winio.PipeConfig{
-		SecurityDescriptor: "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)",
+		SecurityDescriptor: "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)",
 		InputBufferSize:    65536,
 		OutputBufferSize:   65536,
 	}
@@ -1262,10 +1371,35 @@ func servePipeConn(c net.Conn, engine *Engine, triggerShutdown func()) {
 				if _, hasCustom := req.Params["custom_domains"]; hasCustom {
 					engine.shield.SetCustomDomains(extractStringSlice(req.Params["custom_domains"]))
 				}
+				if _, hasAllow := req.Params["allowlist_domains"]; hasAllow {
+					engine.shield.SetAllowlistDomains(extractStringSlice(req.Params["allowlist_domains"]))
+				}
+				if rawCats, ok := req.Params["categories"].(map[string]any); ok {
+					cats := engine.shield.Stats().Categories
+					if v, ok := rawCats["ads"].(bool); ok {
+						cats.Ads = v
+					}
+					if v, ok := rawCats["trackers"].(bool); ok {
+						cats.Trackers = v
+					}
+					if v, ok := rawCats["telemetry"].(bool); ok {
+						cats.Telemetry = v
+					}
+					if v, ok := rawCats["malware"].(bool); ok {
+						cats.Malware = v
+					}
+					engine.shield.SetCategories(cats)
+				}
 				writeResp(c, ipc.Response{ID: req.ID, OK: true, Data: engine.shield.Stats()})
 			} else {
 				writeResp(c, ipc.Response{ID: req.ID, OK: true, Data: shield.Stats{}})
 			}
+
+		case "get_bridge_token":
+			writeResp(c, ipc.Response{ID: req.ID, OK: true, Data: map[string]any{"token": engine.GetBridgeToken()}})
+
+		case "rotate_bridge_token":
+			writeResp(c, ipc.Response{ID: req.ID, OK: true, Data: map[string]any{"token": engine.RotateBridgeToken()}})
 
 		case "get_shield":
 			if engine.shield != nil {

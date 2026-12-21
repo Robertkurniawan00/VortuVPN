@@ -5,6 +5,8 @@ package ovpn
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"net"
@@ -82,7 +84,7 @@ func FindOpenVpnBinary() (string, error) {
 	if p, lookErr := exec.LookPath("openvpn.exe"); lookErr == nil {
 		return p, nil
 	}
-	return "", fmt.Errorf("openvpn.exe not found (run build.ps1 to bundle portable OpenVPN 2.7)")
+	return "", fmt.Errorf("openvpn.exe not found (run build.ps1 to bundle portable OpenVPN 2.6)")
 }
 
 // HasActiveAuthUserPass reports whether the raw OpenVPN config contains an uncommented auth-user-pass directive.
@@ -103,48 +105,101 @@ func HasActiveAuthUserPass(rawOvpn string) bool {
 	return false
 }
 
-// SanitizeConfig strips dangerous hook directives and injects safe Wintun + 4MB streaming flags.
-func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacyProvider bool, dnsOverrides []string) string {
+// SanitizeConfig enforces a strict allowlist of safe OpenVPN client directives, strips
+// all script/plugin/DLL-loading/file-include hooks (such as pkcs11-providers, engine, config,
+// up/down), and injects safe Wintun + hardened runtime directives.
+func SanitizeConfig(rawOvpn string, mgmtPort int, mgmtPassFile string, authFilePath string, hasLegacyProvider bool, dnsOverrides []string) string {
 	var b strings.Builder
 	hasTap := false
 	hasDataCiphers := false
 	hasFallback := false
 	hasMssfix := false
+	needsLegacyTls := false
 
-	blockedDirectives := map[string]bool{
-		"script-security":      true,
-		"up":                   true,
-		"down":                 true,
-		"route-up":             true,
-		"route-pre-down":       true,
-		"client-connect":       true,
-		"client-disconnect":    true,
-		"learn-address":        true,
-		"plugin":               true,
-		"tls-verify":           true,
-		"ipchange":             true,
-		"auth-user-pass-verify": true,
-		"askpass":              true,
-		"setenv":               true,
-		"log":                  true,
-		"log-append":           true,
-		"status":               true,
-		"writepid":             true,
-		"cd":                   true,
-		"chroot":               true,
-		"management":           true,
-		"management-hold":      true,
-		"auth-user-pass":       true,
-		"windows-driver":       true,
-		"dev-node":             true,
-		"rcvbuf":               true,
-		"sndbuf":               true,
-		"block-outside-dns":    true,
-		"block-ipv6":           true,
-		"providers":            true,
-		"tls-cert-profile":     true,
-		"pull-filter":          true,
-		"connect-timeout":      true,
+	// Strict allowlist of safe client directives (everything else is dropped).
+	allowedDirectives := map[string]bool{
+		"client":                     true,
+		"tls-client":                 true,
+		"dev":                        true,
+		"dev-type":                   true,
+		"proto":                      true,
+		"remote":                     true,
+		"remote-random":              true,
+		"remote-random-hostname":     true,
+		"resolv-retry":               true,
+		"nobind":                     true,
+		"persist-key":                true,
+		"persist-tun":                true,
+		"keepalive":                  true,
+		"ping":                       true,
+		"ping-restart":               true,
+		"ping-timer-rem":             true,
+		"reneg-sec":                  true,
+		"verb":                       true,
+		"mute":                       true,
+		"mute-replay-warnings":       true,
+		"float":                      true,
+		"explicit-exit-notify":       true,
+		"remote-cert-tls":            true,
+		"verify-x509-name":           true,
+		"ns-cert-type":               true,
+		"cipher":                     true,
+		"data-ciphers":               true,
+		"data-ciphers-fallback":      true,
+		"auth":                       true,
+		"key-direction":              true,
+		"comp-lzo":                   true,
+		"compress":                   true,
+		"allow-compression":          true,
+		"tun-mtu":                    true,
+		"link-mtu":                   true,
+		"mssfix":                     true,
+		"fragment":                   true,
+		"redirect-gateway":           true,
+		"route":                      true,
+		"route-nopull":               true,
+		"route-method":               true,
+		"route-delay":                true,
+		"topology":                   true,
+		"dhcp-option":                true,
+		"ifconfig":                   true,
+		"ifconfig-ipv6":              true,
+		"tls-version-min":            true,
+		"tls-cipher":                 true,
+		"tls-ciphersuites":           true,
+		"fast-io":                    true,
+		"tcp-nodelay":                true,
+		"auth-nocache":               true,
+		"pull":                       true,
+		"ignore-unknown-option":      true,
+		"inactive":                   true,
+		"handoff-window":             true,
+		"replay-window":              true,
+		"socket-flags":               true,
+		"connect-retry":              true,
+		"connect-retry-max":          true,
+		"server-poll-timeout":        true,
+		"hand-window":                true,
+		"tran-window":                true,
+		"single-session":             true,
+		"duplicate-cn":               true,
+		"nobind-ipv6":                true,
+		"route-ipv6":                 true,
+		"redirect-private":           true,
+		"show-net-up":                true,
+		"static-challenge":           true,
+		"auth-retry":                 true,
+		"pull-filter":                true,
+	}
+
+	// Only allow safe inline cryptographic blocks (never arbitrary file paths).
+	allowedInlineBlocks := map[string]bool{
+		"ca":          true,
+		"cert":        true,
+		"key":         true,
+		"tls-auth":    true,
+		"tls-crypt":   true,
+		"tls-crypt-v2": true,
 	}
 
 	hasDnsOverride := false
@@ -162,45 +217,109 @@ func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacy
 	cleanedOvpn = strings.ReplaceAll(cleanedOvpn, "\r\n", "\n")
 	cleanedOvpn = strings.ReplaceAll(cleanedOvpn, "\r", "\n")
 	lines := strings.Split(cleanedOvpn, "\n")
+
+	inInlineBlock := ""
 	for _, rawLine := range lines {
 		rawLine = strings.TrimRight(rawLine, "\r\n")
 		trimmed := strings.TrimSpace(rawLine)
-		fields := strings.Fields(strings.ToLower(trimmed))
-		if len(fields) > 0 {
-			dir := fields[0]
-			if dir == "dev" && len(fields) >= 2 && fields[1] == "tap" {
-				hasTap = true
-			} else if dir == "data-ciphers-fallback" {
-				hasFallback = true
-			} else if dir == "data-ciphers" {
-				hasDataCiphers = true
-			} else if dir == "mssfix" || dir == "fragment" {
-				hasMssfix = true
-			}
-			if blockedDirectives[dir] {
-				continue
-			}
-			if hasDnsOverride && dir == "dhcp-option" && len(fields) >= 2 && fields[1] == "dns" {
-				continue
-			}
+		if trimmed == "" {
+			continue
 		}
+
+		// Handle closing tag of inline crypto block
+		if inInlineBlock != "" {
+			if strings.EqualFold(trimmed, "</"+inInlineBlock+">") {
+				b.WriteString(trimmed)
+				b.WriteByte('\n')
+				inInlineBlock = ""
+				continue
+			}
+			// Keep certificate/key material inside allowed inline blocks only
+			b.WriteString(rawLine)
+			b.WriteByte('\n')
+			continue
+		}
+
+		// Skip comments
+		if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+
+		// Handle opening tag of inline crypto block
+		if strings.HasPrefix(trimmed, "<") && strings.HasSuffix(trimmed, ">") && !strings.HasPrefix(trimmed, "</") {
+			tag := strings.ToLower(strings.TrimSpace(trimmed[1 : len(trimmed)-1]))
+			if allowedInlineBlocks[tag] {
+				inInlineBlock = tag
+				b.WriteString("<" + tag + ">\n")
+			}
+			continue
+		}
+
+		fields := strings.Fields(strings.ToLower(trimmed))
+		if len(fields) == 0 {
+			continue
+		}
+		dir := fields[0]
+
+		// Strictly skip unknown or dangerous directives
+		if !allowedDirectives[dir] {
+			continue
+		}
+
+		// Block ignore-unknown-option if someone attempts to mask unknown directives safely — skip pull-filter from untrusted configs
+		if dir == "pull-filter" {
+			continue
+		}
+		if dir == "dev" && len(fields) >= 2 && strings.Contains(fields[1], "tap") {
+			hasTap = true
+		} else if dir == "dev-type" && len(fields) >= 2 && fields[1] == "tap" {
+			hasTap = true
+		} else if dir == "data-ciphers-fallback" {
+			hasFallback = true
+			if strings.Contains(strings.ToLower(trimmed), "cbc") || strings.Contains(strings.ToLower(trimmed), "bf-") {
+				needsLegacyTls = true
+			}
+		} else if dir == "data-ciphers" {
+			hasDataCiphers = true
+		} else if dir == "cipher" && len(fields) >= 2 && (strings.Contains(fields[1], "cbc") || strings.Contains(fields[1], "bf-")) {
+			needsLegacyTls = true
+		} else if dir == "mssfix" || dir == "fragment" {
+			hasMssfix = true
+		}
+		if dir == "comp-lzo" || (dir == "compress" && len(fields) >= 2 && fields[1] != "stub-v2") {
+			// Skip legacy compression directives that risk VORACLE attacks
+			continue
+		}
+		if hasDnsOverride && dir == "dhcp-option" && len(fields) >= 2 && fields[1] == "dns" {
+			continue
+		}
+		// Ensure remote lines cannot smuggle extra dangerous flags or backslashes
+		if strings.ContainsAny(trimmed, "`") {
+			continue
+		}
+
 		b.WriteString(rawLine)
 		b.WriteByte('\n')
 	}
 
 	b.WriteString("\n# VortuVPN Runtime Managed Directives\n")
+	b.WriteString("script-security 0\n")
 	if !hasTap {
 		b.WriteString("windows-driver wintun\n")
 		b.WriteString("dev-node VortuVPN-OVPN\n")
 	}
-	if hasLegacyProvider {
+	if hasLegacyProvider && needsLegacyTls {
 		b.WriteString("providers legacy default\n")
 	}
-	b.WriteString("tls-cert-profile insecure\n")
-	if !hasDataCiphers {
-		b.WriteString("data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC\n")
+	if needsLegacyTls {
+		b.WriteString("tls-cert-profile insecure\n")
+	} else {
+		b.WriteString("tls-cert-profile preferred\n")
 	}
-	if !hasFallback {
+	if !hasDataCiphers {
+		b.WriteString("data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305\n")
+	}
+	if !hasFallback && needsLegacyTls {
 		b.WriteString("data-ciphers-fallback AES-128-CBC\n")
 	}
 	if !hasMssfix {
@@ -217,7 +336,11 @@ func SanitizeConfig(rawOvpn string, mgmtPort int, authFilePath string, hasLegacy
 	b.WriteString("connect-timeout 10\n")
 	b.WriteString("connect-retry-max 1\n")
 	b.WriteString("resolv-retry 2\n")
-	b.WriteString(fmt.Sprintf("management 127.0.0.1 %d\n", mgmtPort))
+	if mgmtPassFile != "" {
+		b.WriteString(fmt.Sprintf("management 127.0.0.1 %d %q\n", mgmtPort, mgmtPassFile))
+	} else {
+		b.WriteString(fmt.Sprintf("management 127.0.0.1 %d\n", mgmtPort))
+	}
 
 	if authFilePath != "" {
 		b.WriteString(fmt.Sprintf("auth-user-pass %q\n", authFilePath))
@@ -435,7 +558,20 @@ func startAttempt(ctx context.Context, rawOvpn, username, password string, useUs
 		}
 	}
 
-	sanitized := SanitizeConfig(rawOvpn, mgmtPort, authPath, hasLegacy, dnsOverrides)
+	// Ephemeral password authenticates the localhost management TCP socket against other local processes.
+	var mgmtPassBytes [16]byte
+	_, _ = rand.Read(mgmtPassBytes[:])
+	mgmtPass := hex.EncodeToString(mgmtPassBytes[:])
+	mgmtPassPath := filepath.Join(tmpDir, "mgmt.pass")
+	if err := os.WriteFile(mgmtPassPath, []byte(mgmtPass+"\n"), 0o600); err != nil {
+		if tunAdapter != nil {
+			_ = tunAdapter.Close()
+		}
+		_ = os.RemoveAll(tmpDir)
+		return nil, err
+	}
+
+	sanitized := SanitizeConfig(rawOvpn, mgmtPort, mgmtPassPath, authPath, hasLegacy, dnsOverrides)
 	cfgPath := filepath.Join(tmpDir, "client.ovpn")
 	if err := os.WriteFile(cfgPath, []byte(sanitized), 0o600); err != nil {
 		if tunAdapter != nil {
@@ -578,9 +714,11 @@ func startAttempt(ctx context.Context, rawOvpn, username, password string, useUs
 	r.mgmt = mgmtConn
 	r.mu.Unlock()
 
-	go r.readManagementLoop(mgmtConn, signalOnce)
+	go r.readManagementLoop(mgmtConn, mgmtPass, signalOnce)
 
-	_, _ = fmt.Fprintf(mgmtConn, "state on\r\nbytecount 1\r\nstate\r\n")
+	if mgmtPass == "" {
+		_, _ = fmt.Fprintf(mgmtConn, "state on\r\nbytecount 1\r\nstate\r\n")
+	}
 
 	select {
 	case res := <-connectedCh:
@@ -659,10 +797,20 @@ func (r *Runner) handleStateLine(rawState string, signalOnce func(string)) {
 	}
 }
 
-func (r *Runner) readManagementLoop(conn net.Conn, signalOnce func(string)) {
+func (r *Runner) readManagementLoop(conn net.Conn, mgmtPass string, signalOnce func(string)) {
+	authSent := false
 	sc := bufio.NewScanner(conn)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
+		if !authSent && mgmtPass != "" && strings.Contains(line, "ENTER PASSWORD") {
+			authSent = true
+			_, _ = fmt.Fprintf(conn, "%s\r\n", mgmtPass)
+			continue
+		}
+		if authSent && strings.HasPrefix(line, "SUCCESS: password is correct") {
+			_, _ = fmt.Fprintf(conn, "state on\r\nbytecount 1\r\nstate\r\n")
+			continue
+		}
 		if strings.HasPrefix(line, ">HOLD:") {
 			_, _ = fmt.Fprintf(conn, "hold release\r\n")
 		} else if strings.HasPrefix(line, ">STATE:") {

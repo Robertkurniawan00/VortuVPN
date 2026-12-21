@@ -33,6 +33,18 @@ document.addEventListener("DOMContentLoaded", async () => {
   const coreDetailText = document.getElementById("coreDetailText");
   const btnDisconnectCoreL3 = document.getElementById("btnDisconnectCoreL3");
   const lblTrackerShield = document.getElementById("lblTrackerShield");
+  const txtBridgeToken = document.getElementById("txtBridgeToken");
+  const btnSaveBridgeToken = document.getElementById("btnSaveBridgeToken");
+
+  if (btnSaveBridgeToken && txtBridgeToken) {
+    btnSaveBridgeToken.addEventListener("click", () => {
+      const token = txtBridgeToken.value.trim();
+      sendMsg({ type: "SET_BRIDGE_TOKEN", token }, () => {
+        btnSaveBridgeToken.textContent = "Saved";
+        setTimeout(() => { btnSaveBridgeToken.textContent = "Pair"; }, 1200);
+      });
+    });
+  }
 
   const siteBypassCard = document.getElementById("siteBypassCard");
   const txtCurrentDomain = document.getElementById("txtCurrentDomain");
@@ -190,6 +202,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function syncUI(state, coreStatus, desktopServers, extCountries) {
     latestStateSnapshot = state;
+    if (txtBridgeToken && !txtBridgeToken.matches(":focus") && typeof state.bridgeToken === "string" && state.bridgeToken && txtBridgeToken.value !== state.bridgeToken) {
+      txtBridgeToken.value = state.bridgeToken;
+    }
     if (Array.isArray(desktopServers)) cachedDesktopServers = desktopServers;
     if (Array.isArray(extCountries)) cachedExtCountries = extCountries;
     cachedBypassDomains = Array.isArray(state.bypassDomains) ? state.bypassDomains : [];

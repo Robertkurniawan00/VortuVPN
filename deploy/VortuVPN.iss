@@ -2,7 +2,7 @@
 ; Compile with ISCC.exe after running build.ps1
 
 #define MyAppName "VortuVPN"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "VortuVPN"
 #define MyAppExeName "VortuVPN.exe"
 
@@ -33,7 +33,7 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 
 [Run]
-Filename: "sc.exe"; Parameters: "stop VortuVPNCore"; Flags: runhidden waituntilterminated; StatusMsg: "Updating VortuVPNCore background service..."
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""$s = Get-Service VortuVPNCore -ErrorAction SilentlyContinue; if ($s -and $s.Status -ne 'Stopped') { Stop-Service VortuVPNCore -ErrorAction SilentlyContinue; $s.WaitForStatus('Stopped', '00:00:10') }"""; Flags: runhidden waituntilterminated; StatusMsg: "Stopping VortuVPNCore background service..."
 Filename: "{app}\vortuvpn-core.exe"; Parameters: "service install"; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 

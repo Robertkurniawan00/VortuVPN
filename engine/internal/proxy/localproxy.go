@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"io"
 	"log"
@@ -16,7 +17,11 @@ import (
 	"github.com/vortuvpn/engine/internal/shield"
 )
 
-const relayBufSize = 65536 // 64 KB pooled slabs for high-speed bidirectional relay
+const (
+	relayBufSize     = 65536           // 64 KB pooled slabs for high-speed bidirectional relay
+	relayIdleTimeout = 5 * time.Minute // Close idle zombie relays cleanly
+	loopbackSockBuf  = 256 << 10       // 256 KB per loopback socket (prevents 8MB/conn explosion)
+)
 
 // LocalProxy runs a single-port high-speed SOCKS5 + HTTP CONNECT proxy on loopback.
 type LocalProxy struct {
@@ -98,8 +103,8 @@ func (p *LocalProxy) acceptLoop() {
 		}
 		if tc, ok := c.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
-			_ = tc.SetReadBuffer(4 << 20)
-			_ = tc.SetWriteBuffer(4 << 20)
+			_ = tc.SetReadBuffer(loopbackSockBuf)
+			_ = tc.SetWriteBuffer(loopbackSockBuf)
 		}
 		go p.handleConn(c)
 	}
@@ -191,12 +196,13 @@ func (p *LocalProxy) handleSocks5(client net.Conn, br *bufio.Reader) {
 	}
 	port := binary.BigEndian.Uint16(portBuf[:])
 	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
-	if p.isBlockedTarget(host, target) {
+	resolvedTarget, blocked := p.resolveAndCheckTarget(host, target)
+	if blocked {
 		_, _ = client.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
 
-	upstream, err := dialUpstream(target)
+	upstream, err := dialUpstream(resolvedTarget)
 	if err != nil {
 		_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
@@ -242,11 +248,12 @@ func (p *LocalProxy) handleHTTP(client net.Conn, br *bufio.Reader) {
 	target := req.Host
 	if req.Method == http.MethodConnect {
 		target = ensureHostPort(target, "443")
-		if p.isBlockedTarget(target, target) {
+		resolvedTarget, blocked := p.resolveAndCheckTarget(target, target)
+		if blocked {
 			_, _ = client.Write([]byte("HTTP/1.1 403 Forbidden\r\nX-VortuVPN-Shield: blocked\r\n\r\n"))
 			return
 		}
-		upstream, err := dialUpstream(target)
+		upstream, err := dialUpstream(resolvedTarget)
 		if err != nil {
 			_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 			return
@@ -268,21 +275,34 @@ func (p *LocalProxy) handleHTTP(client net.Conn, br *bufio.Reader) {
 		return
 	}
 	target = ensureHostPort(target, "80")
-	if p.isBlockedTarget(target, target) {
+	resolvedTarget, blocked := p.resolveAndCheckTarget(target, target)
+	if blocked {
 		_, _ = client.Write([]byte("HTTP/1.1 403 Forbidden\r\nX-VortuVPN-Shield: blocked\r\n\r\n"))
 		return
 	}
 
-	upstream, err := dialUpstream(target)
+	upstream, err := dialUpstream(resolvedTarget)
 	if err != nil {
 		_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 		return
 	}
 	defer upstream.Close()
 
+	// Strip RFC 9110 hop-by-hop headers and force single-request close so keep-alive
+	// never leaks a subsequent request targeting a different host to this upstream.
+	if connHdr := req.Header.Get("Connection"); connHdr != "" {
+		for _, h := range strings.Split(connHdr, ",") {
+			if name := strings.TrimSpace(h); name != "" {
+				req.Header.Del(name)
+			}
+		}
+	}
+	for _, h := range []string{"Proxy-Connection", "Proxy-Authorization", "Keep-Alive", "TE", "Trailer", "Upgrade"} {
+		req.Header.Del(h)
+	}
 	req.RequestURI = ""
-	req.Header.Del("Proxy-Connection")
-	req.Header.Del("Proxy-Authorization")
+	req.Close = true
+	req.Header.Set("Connection", "close")
 	if err := req.Write(upstream); err != nil {
 		return
 	}
@@ -301,35 +321,56 @@ func isRestrictedLocalIP(ip net.IP) bool {
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
 }
 
-func (p *LocalProxy) isBlockedTarget(rawHost string, target string) bool {
+// resolveAndCheckTarget checks Threat Shield + LAN bypass rules using a single
+// bounded DNS lookup and returns the pinned IP:port target to prevent DNS rebinding.
+func (p *LocalProxy) resolveAndCheckTarget(rawHost string, target string) (string, bool) {
 	if p.isSelfTarget(target) {
-		return true
+		return "", true
 	}
 	if p.shield != nil && p.shield.CheckHost(rawHost, "Proxy") {
-		return true
+		return "", true
 	}
 	if !p.allowLan.Load() {
-		h := rawHost
-		if parsedH, _, err := net.SplitHostPort(target); err == nil {
-			h = parsedH
+		h, portStr, err := net.SplitHostPort(target)
+		if err != nil {
+			h = rawHost
+			portStr = "80"
 		}
 		h = strings.Trim(h, "[]")
 		if strings.EqualFold(h, "localhost") || strings.HasSuffix(strings.ToLower(h), ".local") {
-			return true
+			return "", true
 		}
 		if ip := net.ParseIP(h); ip != nil {
 			if isRestrictedLocalIP(ip) {
-				return true
+				return "", true
 			}
-		} else if addrs, err := net.LookupIP(h); err == nil {
-			for _, ip := range addrs {
-				if isRestrictedLocalIP(ip) {
-					return true
-				}
+			return target, false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		ips, rErr := net.DefaultResolver.LookupIPAddr(ctx, h)
+		if rErr != nil || len(ips) == 0 {
+			return target, false
+		}
+		var chosenV4, chosenV6 net.IP
+		for _, ia := range ips {
+			if isRestrictedLocalIP(ia.IP) {
+				return "", true
+			}
+			if v4 := ia.IP.To4(); v4 != nil && chosenV4 == nil {
+				chosenV4 = v4
+			} else if chosenV6 == nil {
+				chosenV6 = ia.IP
 			}
 		}
+		if chosenV4 != nil {
+			return net.JoinHostPort(chosenV4.String(), portStr), false
+		}
+		if chosenV6 != nil {
+			return net.JoinHostPort(chosenV6.String(), portStr), false
+		}
 	}
-	return false
+	return target, false
 }
 
 func (p *LocalProxy) isSelfTarget(target string) bool {
@@ -345,19 +386,6 @@ func (p *LocalProxy) isSelfTarget(target string) bool {
 	return cleanHost == "127.0.0.1" || cleanHost == "localhost" || cleanHost == "::1"
 }
 
-type atomicWriter struct {
-	w       io.Writer
-	counter *atomic.Uint64
-}
-
-func (aw atomicWriter) Write(b []byte) (int, error) {
-	n, err := aw.w.Write(b)
-	if n > 0 {
-		aw.counter.Add(uint64(n))
-	}
-	return n, err
-}
-
 func (p *LocalProxy) relay(client net.Conn, upstream net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -366,14 +394,33 @@ func (p *LocalProxy) relay(client net.Conn, upstream net.Conn) {
 		defer wg.Done()
 		bufPtr := p.bufPool.Get().(*[]byte)
 		defer p.bufPool.Put(bufPtr)
-		_, err := io.CopyBuffer(atomicWriter{w: dst, counter: counter}, src, *bufPtr)
-		if err != nil {
-			_ = dst.Close()
-			_ = src.Close()
-			return
-		}
-		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = tc.CloseWrite()
+		buf := *bufPtr
+		for {
+			_ = src.SetReadDeadline(time.Now().Add(relayIdleTimeout))
+			nr, rErr := src.Read(buf)
+			if nr > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(30 * time.Second))
+				nw, wErr := dst.Write(buf[:nr])
+				if nw > 0 {
+					counter.Add(uint64(nw))
+				}
+				if wErr != nil || nw != nr {
+					_ = dst.Close()
+					_ = src.Close()
+					return
+				}
+			}
+			if rErr != nil {
+				if rErr == io.EOF {
+					if tc, ok := dst.(interface{ CloseWrite() error }); ok {
+						_ = tc.CloseWrite()
+					}
+					return
+				}
+				_ = dst.Close()
+				_ = src.Close()
+				return
+			}
 		}
 	}
 

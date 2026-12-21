@@ -53,6 +53,27 @@ func TestBlocklistMatchesSubdomainsAndCustomRules(t *testing.T) {
 	if st.BlockedHits != 2 {
 		t.Fatalf("expected 2 blocked hits, got %d", st.BlockedHits)
 	}
+
+	// Verify allowlist overrides built-in & custom blocklist
+	bl.SetAllowlistDomains([]string{"doubleclick.net", "evil.local.test"})
+	if bl.CheckHost("stats.g.doubleclick.net", "DNS") {
+		t.Fatalf("allowlisted domain must not be blocked")
+	}
+	if bl.CheckHost("sub.evil.local.test", "DNS") {
+		t.Fatalf("allowlisted custom domain must not be blocked")
+	}
+
+	// Verify category toggles
+	bl.SetAllowlistDomains(nil)
+	cats := DefaultCategories()
+	cats.Ads = false
+	bl.SetCategories(cats)
+	if bl.CheckHost("doubleclick.net", "DNS") {
+		t.Fatalf("Ad domain must not be blocked when Ads category is disabled")
+	}
+	if !bl.CheckHost("analytics.tiktok.com", "DNS") {
+		t.Fatalf("Telemetry domain should still be blocked when only Ads category is disabled")
+	}
 }
 
 func TestDnsProxyBlocksMalwareAndForwardsCleanQueries(t *testing.T) {

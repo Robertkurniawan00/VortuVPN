@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using VortuVPN.Core.Models;
@@ -12,7 +13,10 @@ namespace VortuVPN.Core.Services;
 public sealed class ProfileStore
 {
     private static readonly byte[] Entropy = "VortuVPN-DPAPI-v1"u8.ToArray();
+    private static readonly Mutex StoreMutex = new(false, @"Local\VortuVPNProfileStoreIO");
     private readonly string _storePath;
+
+    public string? LastLoadError { get; private set; }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct DATA_BLOB
@@ -55,17 +59,22 @@ public sealed class ProfileStore
 
     public List<VpnProfile> LoadAll()
     {
+        LastLoadError = null;
         if (!File.Exists(_storePath)) return [];
 
+        byte[]? plain = null;
+        bool locked = false;
         try
         {
+            try { locked = StoreMutex.WaitOne(TimeSpan.FromSeconds(3)); } catch (AbandonedMutexException) { locked = true; }
             byte[] encrypted = File.ReadAllBytes(_storePath);
-            byte[] plain = Unprotect(encrypted);
+            plain = Unprotect(encrypted);
             string json = Encoding.UTF8.GetString(plain);
             return JsonSerializer.Deserialize<List<VpnProfile>>(json) ?? [];
         }
-        catch
+        catch (Exception ex)
         {
+            LastLoadError = ex.Message;
             try
             {
                 string backupPath = _storePath + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss") + ".bak";
@@ -77,16 +86,31 @@ public sealed class ProfileStore
             }
             return [];
         }
+        finally
+        {
+            if (plain is not null) CryptographicOperations.ZeroMemory(plain);
+            if (locked) { try { StoreMutex.ReleaseMutex(); } catch { } }
+        }
     }
 
     public void SaveAll(IEnumerable<VpnProfile> profiles)
     {
         string json = JsonSerializer.Serialize(profiles, new JsonSerializerOptions { WriteIndented = true });
         byte[] plain = Encoding.UTF8.GetBytes(json);
-        byte[] encrypted = Protect(plain);
-        string tmpPath = _storePath + ".tmp";
-        File.WriteAllBytes(tmpPath, encrypted);
-        File.Move(tmpPath, _storePath, overwrite: true);
+        bool locked = false;
+        try
+        {
+            byte[] encrypted = Protect(plain);
+            try { locked = StoreMutex.WaitOne(TimeSpan.FromSeconds(3)); } catch (AbandonedMutexException) { locked = true; }
+            string tmpPath = _storePath + ".tmp";
+            File.WriteAllBytes(tmpPath, encrypted);
+            File.Move(tmpPath, _storePath, overwrite: true);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plain);
+            if (locked) { try { StoreMutex.ReleaseMutex(); } catch { } }
+        }
     }
 
     private static byte[] Protect(byte[] data)

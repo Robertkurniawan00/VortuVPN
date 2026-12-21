@@ -134,12 +134,36 @@ public sealed class CoreIpcClient : IDisposable
             vpn_only_exes = vpnOnlyExes.ToArray()
         }, 8000, ct);
 
-    public Task<ShieldStatsResult> SetShieldAsync(bool enabled, IEnumerable<string> customDomains, CancellationToken ct = default)
+    public Task<ShieldStatsResult> SetShieldAsync(
+        bool enabled,
+        IEnumerable<string> customDomains,
+        IEnumerable<string>? allowlistDomains = null,
+        ShieldCategoriesDto? categories = null,
+        CancellationToken ct = default)
         => CallAsync<ShieldStatsResult>("set_shield", new
         {
             enabled,
-            custom_domains = customDomains.ToArray()
+            custom_domains = customDomains.ToArray(),
+            allowlist_domains = (allowlistDomains ?? []).ToArray(),
+            categories = categories ?? new ShieldCategoriesDto()
         }, 5000, ct);
+
+    private sealed class TokenResponse
+    {
+        public string token { get; set; } = string.Empty;
+    }
+
+    public async Task<string> GetBridgeTokenAsync(CancellationToken ct = default)
+    {
+        var res = await CallAsync<TokenResponse>("get_bridge_token", null, 3000, ct).ConfigureAwait(false);
+        return res.token;
+    }
+
+    public async Task<string> RotateBridgeTokenAsync(CancellationToken ct = default)
+    {
+        var res = await CallAsync<TokenResponse>("rotate_bridge_token", null, 3000, ct).ConfigureAwait(false);
+        return res.token;
+    }
 
     public Task<ShieldStatsResult> GetShieldStatsAsync(CancellationToken ct = default)
         => CallAsync<ShieldStatsResult>("get_shield", null, 3000, ct);

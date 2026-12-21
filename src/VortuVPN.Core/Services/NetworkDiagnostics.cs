@@ -27,7 +27,7 @@ public static class NetworkDiagnostics
             cfCts.CancelAfter(TimeSpan.FromSeconds(5));
             var sw = Stopwatch.StartNew();
             using var req = new HttpRequestMessage(HttpMethod.Get, "https://1.1.1.1/cdn-cgi/trace");
-            req.Headers.UserAgent.ParseAdd("VortuVPN/1.0");
+            req.Headers.UserAgent.ParseAdd("VortuVPN/1.2");
             using var resp = await Http.SendAsync(req, cfCts.Token).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
             string body = await resp.Content.ReadAsStringAsync(cfCts.Token).ConfigureAwait(false);
@@ -64,17 +64,21 @@ public static class NetworkDiagnostics
             using var geoCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             geoCts.CancelAfter(TimeSpan.FromSeconds(5));
             var sw = Stopwatch.StartNew();
-            using var req = new HttpRequestMessage(HttpMethod.Get, "http://ip-api.com/json/?fields=query,countryCode,isp");
-            req.Headers.UserAgent.ParseAdd("VortuVPN/1.0");
+            using var req = new HttpRequestMessage(HttpMethod.Get, "https://ipwho.is/?fields=ip,country_code,connection");
+            req.Headers.UserAgent.ParseAdd("VortuVPN/1.2");
             using var resp = await Http.SendAsync(req, geoCts.Token).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
             string json = await resp.Content.ReadAsStringAsync(geoCts.Token).ConfigureAwait(false);
             sw.Stop();
             using var doc = System.Text.Json.JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("query", out var ipProp) && !string.IsNullOrWhiteSpace(ipProp.GetString()))
+            if (doc.RootElement.TryGetProperty("ip", out var ipProp) && !string.IsNullOrWhiteSpace(ipProp.GetString()))
             {
-                string cc = doc.RootElement.TryGetProperty("countryCode", out var ccProp) ? (ccProp.GetString() ?? "Relay") : "Relay";
-                string isp = doc.RootElement.TryGetProperty("isp", out var ispProp) ? (ispProp.GetString() ?? "VPN") : "VPN";
+                string cc = doc.RootElement.TryGetProperty("country_code", out var ccProp) ? (ccProp.GetString() ?? "Relay") : "Relay";
+                string isp = "VPN";
+                if (doc.RootElement.TryGetProperty("connection", out var connEl) && connEl.TryGetProperty("isp", out var ispProp))
+                {
+                    isp = ispProp.GetString() ?? "VPN";
+                }
                 return new PublicIpInfo
                 {
                     Ip = ipProp.GetString()!,
@@ -94,7 +98,7 @@ public static class NetworkDiagnostics
         ipifyCts.CancelAfter(TimeSpan.FromSeconds(5));
         var sw3 = Stopwatch.StartNew();
         using var req3 = new HttpRequestMessage(HttpMethod.Get, "https://api.ipify.org?format=json");
-        req3.Headers.UserAgent.ParseAdd("VortuVPN/1.0");
+        req3.Headers.UserAgent.ParseAdd("VortuVPN/1.2");
         using var resp3 = await Http.SendAsync(req3, ipifyCts.Token).ConfigureAwait(false);
         resp3.EnsureSuccessStatusCode();
         string j3 = await resp3.Content.ReadAsStringAsync(ipifyCts.Token).ConfigureAwait(false);
@@ -113,22 +117,34 @@ public static class NetworkDiagnostics
 
     public static async Task<string> FetchSubscriptionTextAsync(string url, CancellationToken ct = default)
     {
-        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) ||
-            (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
         {
-            throw new ArgumentException("Invalid subscription URL (http/https required).", nameof(url));
+            throw new ArgumentException("Only HTTPS subscription URLs are allowed to protect private keys in transit.", nameof(url));
         }
 
+        const int maxBytes = 2_000_000;
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-        req.Headers.UserAgent.ParseAdd("VortuVPN/1.0");
-        using var resp = await Http.SendAsync(req, ct).ConfigureAwait(false);
+        req.Headers.UserAgent.ParseAdd("VortuVPN/1.2");
+        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
-        string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        if (body.Length > 2_000_000)
+        if (resp.Content.Headers.ContentLength is > maxBytes)
         {
             throw new InvalidDataException("Subscription payload exceeds 2 MB limit.");
         }
-        return body;
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        byte[] buf = new byte[16384];
+        while (true)
+        {
+            int n = await stream.ReadAsync(buf, ct).ConfigureAwait(false);
+            if (n <= 0) break;
+            if (ms.Length + n > maxBytes)
+            {
+                throw new InvalidDataException("Subscription payload exceeds 2 MB limit.");
+            }
+            ms.Write(buf, 0, n);
+        }
+        return Encoding.UTF8.GetString(ms.ToArray());
     }
 
     public static string GetActiveDnsSummary()
@@ -184,55 +200,88 @@ public static class NetworkDiagnostics
 
     public static async Task<SpeedTestResult> RunRealSpeedTestAsync(
         IProgress<string>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IProgress<(string Phase, double LiveMbps, double Fraction)>? liveProgress = null)
     {
         progress?.Report("Checking egress IP & latency...");
+        liveProgress?.Report(("Latency", 0, 0.05));
         var trace = await GetPublicIpTraceAsync(ct).ConfigureAwait(false);
         var (pingMs, jitterMs) = await MeasureTcpLatencyAsync("1.1.1.1", 443, 5, ct).ConfigureAwait(false);
 
-        progress?.Report("Measuring multi-stream download throughput...");
+        // Time-boxed multi-stream download test (8 seconds max) so slow relays never hang for minutes.
+        progress?.Report("Measuring multi-stream download throughput (8s)...");
         const int downStreams = 4;
-        const int downBytesPerStream = 8_000_000;
+        const int downBytesPerStream = 25_000_000;
+        long totalDownBytes = 0;
         var downSw = Stopwatch.StartNew();
+        using var downCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        downCts.CancelAfter(TimeSpan.FromSeconds(8));
+
         var downTasks = Enumerable.Range(0, downStreams).Select(async _ =>
         {
-            using var resp = await SpeedTestHttp.GetAsync(
-                $"https://speed.cloudflare.com/__down?bytes={downBytesPerStream}",
-                HttpCompletionOption.ResponseHeadersRead,
-                ct).ConfigureAwait(false);
-            resp.EnsureSuccessStatusCode();
-            await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            byte[] buf = new byte[65536];
-            long total = 0;
-            while (true)
+            try
             {
-                int n = await stream.ReadAsync(buf, ct).ConfigureAwait(false);
-                if (n <= 0) break;
-                total += n;
+                using var resp = await SpeedTestHttp.GetAsync(
+                    $"https://speed.cloudflare.com/__down?bytes={downBytesPerStream}",
+                    HttpCompletionOption.ResponseHeadersRead,
+                    downCts.Token).ConfigureAwait(false);
+                resp.EnsureSuccessStatusCode();
+                await using var stream = await resp.Content.ReadAsStreamAsync(downCts.Token).ConfigureAwait(false);
+                byte[] buf = new byte[65536];
+                while (!downCts.Token.IsCancellationRequested)
+                {
+                    int n = await stream.ReadAsync(buf, downCts.Token).ConfigureAwait(false);
+                    if (n <= 0) break;
+                    long cur = Interlocked.Add(ref totalDownBytes, n);
+                    double sec = Math.Max(downSw.Elapsed.TotalSeconds, 0.05);
+                    double mbps = (cur * 8.0) / (sec * 1_000_000.0);
+                    liveProgress?.Report(("Download", mbps, Math.Min(0.55, 0.1 + (sec / 8.0) * 0.45)));
+                }
             }
-            return total;
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // Normal time-box completion
+            }
         });
-        long[] downCounts = await Task.WhenAll(downTasks).ConfigureAwait(false);
+        await Task.WhenAll(downTasks).ConfigureAwait(false);
         downSw.Stop();
-        double downMbps = (downCounts.Sum() * 8.0) / (Math.Max(downSw.Elapsed.TotalSeconds, 0.001) * 1_000_000.0);
+        double downMbps = (Interlocked.Read(ref totalDownBytes) * 8.0) / (Math.Max(downSw.Elapsed.TotalSeconds, 0.001) * 1_000_000.0);
 
-        progress?.Report("Measuring multi-stream upload throughput...");
+        // Time-boxed multi-stream upload test (6 seconds max)
+        progress?.Report("Measuring multi-stream upload throughput (6s)...");
         const int upStreams = 2;
-        const int upBytesPerStream = 4_000_000;
+        const int upBytesPerStream = 2_000_000;
         byte[] uploadPayload = new byte[upBytesPerStream];
         Random.Shared.NextBytes(uploadPayload);
+        long totalUpBytes = 0;
 
         var upSw = Stopwatch.StartNew();
+        using var upCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        upCts.CancelAfter(TimeSpan.FromSeconds(6));
         var upTasks = Enumerable.Range(0, upStreams).Select(async _ =>
         {
-            using var content = new ByteArrayContent(uploadPayload);
-            using var resp = await SpeedTestHttp.PostAsync("https://speed.cloudflare.com/__up", content, ct).ConfigureAwait(false);
-            resp.EnsureSuccessStatusCode();
-            return (long)upBytesPerStream;
+            while (!upCts.Token.IsCancellationRequested)
+            {
+                try
+                {
+                    using var content = new ByteArrayContent(uploadPayload);
+                    using var resp = await SpeedTestHttp.PostAsync("https://speed.cloudflare.com/__up", content, upCts.Token).ConfigureAwait(false);
+                    resp.EnsureSuccessStatusCode();
+                    long cur = Interlocked.Add(ref totalUpBytes, upBytesPerStream);
+                    double sec = Math.Max(upSw.Elapsed.TotalSeconds, 0.05);
+                    double mbps = (cur * 8.0) / (sec * 1_000_000.0);
+                    liveProgress?.Report(("Upload", mbps, Math.Min(0.98, 0.55 + (sec / 6.0) * 0.43)));
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    break;
+                }
+            }
         });
-        long[] upCounts = await Task.WhenAll(upTasks).ConfigureAwait(false);
+        await Task.WhenAll(upTasks).ConfigureAwait(false);
         upSw.Stop();
-        double upMbps = (upCounts.Sum() * 8.0) / (Math.Max(upSw.Elapsed.TotalSeconds, 0.001) * 1_000_000.0);
+        double upMbps = (Interlocked.Read(ref totalUpBytes) * 8.0) / (Math.Max(upSw.Elapsed.TotalSeconds, 0.001) * 1_000_000.0);
+        liveProgress?.Report(("Done", downMbps, 1.0));
 
         return new SpeedTestResult
         {
@@ -284,7 +333,7 @@ public static class NetworkDiagnostics
                     Service = t.Name,
                     Reachable = ok,
                     LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 0),
-                    Note = $"HTTP {code}"
+                    Note = ok ? $"HTTP {code} (reachability only)" : $"HTTP {code}"
                 };
             }
             catch (Exception ex)

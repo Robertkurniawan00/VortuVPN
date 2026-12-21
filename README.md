@@ -97,7 +97,8 @@ Or deploy via Docker:
 
 ```bash
 docker build -f deploy/Dockerfile.server -t vortuvpn-server .
-docker run -d --privileged --net=host --name vortuvpn-server vortuvpn-server
+docker run -d --name vortuvpn-server --cap-add=NET_ADMIN --device=/dev/net/tun \
+  --sysctl net.ipv4.ip_forward=1 -p 51820:51820/udp -v vortuvpn_cfg:/etc/vortuvpn vortuvpn-server
 ```
 
 ---

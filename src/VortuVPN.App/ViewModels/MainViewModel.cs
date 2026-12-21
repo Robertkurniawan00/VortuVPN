@@ -1,5 +1,10 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Windows;
+using System.Windows.Data;
+using System.Windows.Media;
+using Microsoft.Win32;
 using VortuVPN.Core.Models;
 using VortuVPN.Core.Native;
 using VortuVPN.Core.Services;
@@ -10,9 +15,20 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 {
     private readonly ProfileStore _store = new();
     private readonly ProtectionStore _protectionStore = new();
+    private readonly SettingsStore _settingsStore = new();
     private readonly SmartProtectionSettings _protection;
+    private readonly AppSettings _settings;
     private readonly TunnelManager _tunnel = new();
     private readonly CancellationTokenSource _cts = new();
+
+    private const int SparklineSamples = 40;
+    private const double SparklineWidth = 340;
+    private const double SparklineHeight = 44;
+    private readonly Queue<double> _rxHistory = new();
+    private readonly Queue<double> _txHistory = new();
+    private PointCollection _rxSparklinePoints = [];
+    private PointCollection _txSparklinePoints = [];
+    private PointCollection _rxSparklineFill = [];
 
     private string _tunnelState = "Disconnected";
     private string _publicIp = "-";
@@ -32,13 +48,27 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private DateTime _nextReconnectUtc = DateTime.MinValue;
     private bool _killSwitchEnabled = true;
     private bool _autoReconnectEnabled = true;
+    private bool _minimizeToTrayOnClose = true;
+    private bool _startWithWindows;
+    private bool _autoConnectOnLaunch;
     private bool _threatShieldEnabled = true;
     private bool _appGuardEnabled = true;
+    private bool _blockAds = true;
+    private bool _blockTrackers = true;
+    private bool _blockTelemetry = true;
+    private bool _blockMalware = true;
     private int _busyCount;
     private VpnProfile? _selectedProfile;
     private CancellationTokenSource? _ipRefreshCts;
     private CancellationTokenSource? _connectAttemptCts;
     private bool _disposed;
+
+    // Search & filter
+    private string _serverSearchText = string.Empty;
+    private string _serverFilterMode = "All"; // All | WG | OVPN | Fav
+    private string _editProfileName = string.Empty;
+    private string _editProfileEndpoint = string.Empty;
+    private string _bridgeTokenText = "Start core to generate pairing token";
 
     // Smart App Control & WFP App Guard / Threat Shield state
     private string _smartAppAuditText = "Auditing Windows Smart App Control & binary signatures...";
@@ -47,15 +77,20 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private string _shieldSummary = "Standby";
     private string _shieldRecentText = "No blocked threat/tracker hits recorded yet.";
     private string _customBlockedDomainsText = string.Empty;
+    private string _allowlistDomainsText = string.Empty;
 
     // Speedtest & Diagnostics
     private string _speedDownText = "- Mbps";
     private string _speedUpText = "- Mbps";
     private string _speedPingText = "- ms";
     private string _speedProgressText = "Measure download, upload, and latency via Cloudflare Edge.";
+    private double _speedProgressFraction;
+    private string _speedLiveMbpsText = string.Empty;
     private string _streamingAuditText = "Run audit to verify Netflix, YouTube 4K, Disney+ & Twitch reachability.";
     private string _routeTableText = string.Empty;
-    private string _dnsSummaryText = "Click 'Check DNS Resolvers' to inspect active DNS servers.";
+    private string _dnsSummaryText = "Click 'Check' to inspect active DNS servers.";
+    private string _logFilterLevel = "All";
+    private string _logSearchText = string.Empty;
 
     // Self-hosted Wizard
     private string _serverPublicIp = "203.0.113.10";
@@ -77,15 +112,47 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public event Action<string, string>? StatusNotificationRequested;
 
     public ObservableCollection<VpnProfile> Profiles { get; } = [];
+    public ICollectionView FilteredProfiles { get; }
+    public ObservableCollection<AppGuardRuleItem> AppGuardItems { get; } = [];
+    public ObservableCollection<SpeedHistoryRow> SpeedHistory { get; } = [];
     public ObservableCollection<string> Logs { get; } = [];
+    public ICollectionView FilteredLogs { get; }
 
     public MainViewModel()
     {
         _tunnel.LogReceived += AppendLog;
+        _settings = _settingsStore.Load();
+        _killSwitchEnabled = _settings.KillSwitchEnabled;
+        _autoReconnectEnabled = _settings.AutoReconnectEnabled;
+        _minimizeToTrayOnClose = _settings.MinimizeToTrayOnClose;
+        _startWithWindows = _settings.StartWithWindows;
+        _autoConnectOnLaunch = _settings.AutoConnectOnLaunch;
+        foreach (var h in _settings.SpeedTestHistory)
+        {
+            SpeedHistory.Add(SpeedHistoryRow.FromResult(h));
+        }
+
         _protection = _protectionStore.Load();
         _threatShieldEnabled = _protection.ThreatShieldEnabled;
         _appGuardEnabled = _protection.AppGuardEnabled;
+        _blockAds = _protection.BlockAds;
+        _blockTrackers = _protection.BlockTrackers;
+        _blockTelemetry = _protection.BlockTelemetry;
+        _blockMalware = _protection.BlockMalware;
         _customBlockedDomainsText = string.Join(", ", _protection.CustomBlockedDomains);
+        _allowlistDomainsText = string.Join(", ", _protection.AllowlistDomains);
+
+        for (int i = 0; i < SparklineSamples; i++)
+        {
+            _rxHistory.Enqueue(0);
+            _txHistory.Enqueue(0);
+        }
+        UpdateSparklinePoints();
+
+        FilteredProfiles = CollectionViewSource.GetDefaultView(Profiles);
+        FilteredProfiles.Filter = FilterProfilePredicate;
+        FilteredLogs = CollectionViewSource.GetDefaultView(Logs);
+        FilteredLogs.Filter = FilterLogPredicate;
 
         foreach (var p in _store.LoadAll())
         {
@@ -94,6 +161,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 p.CountryCode = p.ResolveCountryCode();
             }
             Profiles.Add(p);
+        }
+        if (!string.IsNullOrWhiteSpace(_store.LastLoadError))
+        {
+            AppendLog($"[warn] Failed to decrypt saved profiles (backed up corrupt file): {_store.LastLoadError}");
         }
         Profiles.CollectionChanged += (_, _) =>
         {
@@ -114,36 +185,58 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         BrowseConfigFileCommand = new RelayCommand(BrowseConfigFile);
         ImportConfCommand = new RelayCommand(ImportConf);
         ExportConfCommand = new RelayCommand(ExportSelectedConf, () => SelectedProfile is not null);
-        DeleteProfileCommand = new RelayCommand(DeleteSelectedProfile, () => SelectedProfile is not null && !IsConnected);
+        DeleteProfileCommand = new RelayCommand(DeleteSelectedProfile, () => SelectedProfile is not null && !ReferenceEquals(SelectedProfile, _tunnel.ActiveProfile));
         RunSpeedTestCommand = new AsyncRelayCommand(RunSpeedTestAsync, () => !IsBusy, onErr);
         RunStreamingAuditCommand = new AsyncRelayCommand(RunStreamingAuditAsync, () => !IsBusy, onErr);
         CheckDnsCommand = new RelayCommand(CheckDnsResolvers);
         RefreshRoutesCommand = new AsyncRelayCommand(RefreshRoutesAsync, null, onErr);
         GenerateServerBundleCommand = new AsyncRelayCommand(GenerateServerBundleAsync, () => !IsBusy, onErr);
+        CopyServerJsonCommand = new RelayCommand(() => CopyToClipboard(GeneratedServerJson, "server.json"), () => !string.IsNullOrWhiteSpace(GeneratedServerJson));
+        CopyDeployCmdsCommand = new RelayCommand(() => CopyToClipboard(GeneratedDeployCmds, "deploy commands"), () => !string.IsNullOrWhiteSpace(GeneratedDeployCmds));
+        SaveServerBundleCommand = new RelayCommand(SaveServerBundleFiles, () => !string.IsNullOrWhiteSpace(GeneratedServerJson));
         InstallServiceCommand = new AsyncRelayCommand(InstallServiceAsync, () => !IsBusy, onErr);
         UninstallServiceCommand = new AsyncRelayCommand(UninstallServiceAsync, () => !IsBusy, onErr);
         ApplyIdBypassPresetCommand = new RelayCommand(ApplyIndonesiaBypassPreset, () => SelectedProfile is not null);
         ApplyStreamingBypassPresetCommand = new RelayCommand(ApplyStreamingBypassPreset, () => SelectedProfile is not null);
         ClearBypassDomainsCommand = new RelayCommand(ClearBypassDomains, () => SelectedProfile is not null);
+        SaveProfileEditsCommand = new RelayCommand(SaveProfileEdits, () => SelectedProfile is not null);
+        ToggleFavoriteCommand = new RelayCommand<VpnProfile>(ToggleFavoriteProfile);
+        SetServerFilterCommand = new RelayCommand<string>(mode => ServerFilterMode = string.IsNullOrWhiteSpace(mode) ? "All" : mode);
+        CopyErrorCommand = new RelayCommand(() => CopyToClipboard(_lastErrorText, "error details"), () => !string.IsNullOrWhiteSpace(_lastErrorText));
+        RetryConnectCommand = new AsyncRelayCommand(ToggleConnectAsync, () => !IsConnected && !IsConnecting && SelectedProfile is not null, onErr);
+        CopyBridgeTokenCommand = new RelayCommand(() => CopyToClipboard(BridgeTokenText, "pairing token"), () => BridgeTokenText.Length == 48);
+        RotateBridgeTokenCommand = new AsyncRelayCommand(RotateBridgeTokenAsync, null, onErr);
+        CopyLogsCommand = new RelayCommand(() => CopyToClipboard(string.Join(Environment.NewLine, Logs), "activity log"), () => Logs.Count > 0);
+        ExportLogsCommand = new RelayCommand(ExportLogsToFile, () => Logs.Count > 0);
+        ClearLogsCommand = new RelayCommand(() => { Logs.Clear(); CopyLogsCommand.RaiseCanExecuteChanged(); ExportLogsCommand.RaiseCanExecuteChanged(); });
 
         AddBlockedAppCommand = new AsyncRelayCommand(() => AddAppGuardExeAsync(vpnOnly: false), null, onErr);
         AddVpnOnlyAppCommand = new AsyncRelayCommand(() => AddAppGuardExeAsync(vpnOnly: true), null, onErr);
+        RemoveAppGuardItemCommand = new RelayCommand<AppGuardRuleItem>(item => _ = RemoveAppGuardItemAsync(item));
+        ToggleAppGuardModeCommand = new RelayCommand<AppGuardRuleItem>(item => _ = ToggleAppGuardModeAsync(item));
         ClearAppGuardCommand = new AsyncRelayCommand(ClearAppGuardAsync, null, onErr);
         ApplyShieldDomainsCommand = new AsyncRelayCommand(SyncShieldToCoreAsync, null, onErr);
         AuditSmartAppCommand = new RelayCommand(RunSmartAppAudit);
         UnblockMotwCommand = new RelayCommand(ClearMotwFromBinaries);
 
-        SelectedProfile = Profiles.FirstOrDefault();
+        SelectedProfile = (!string.IsNullOrWhiteSpace(_settings.LastSelectedProfileId)
+            ? Profiles.FirstOrDefault(p => p.Id == _settings.LastSelectedProfileId)
+            : null) ?? Profiles.FirstOrDefault();
+
         RefreshAppGuardText();
         RunSmartAppAudit();
 
-        AppendLog($"[{DateTime.Now:HH:mm:ss}] VortuVPN initialized (Admin={Win32Network.IsRunningElevated()}, Profiles={Profiles.Count}).");
+        AppendLog($"[{DateTime.Now:HH:mm:ss}] VortuVPN v1.2 initialized (Admin={Win32Network.IsRunningElevated()}, Profiles={Profiles.Count}).");
         CheckDnsResolvers();
         _ = RefreshServiceStatusAsync();
         _ = SyncProtectionOnStartupAsync();
         _ = StartTelemetryLoopAsync(_cts.Token);
         _ = RefreshPublicIpAsync();
         _ = VerifySavedNodesOnStartupAsync(_cts.Token);
+        if (AutoConnectOnLaunch && SelectedProfile is not null)
+        {
+            _ = AutoConnectAfterDelayAsync();
+        }
     }
 
     public AsyncRelayCommand ConnectToggleCommand { get; }
@@ -162,17 +255,323 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public RelayCommand CheckDnsCommand { get; }
     public AsyncRelayCommand RefreshRoutesCommand { get; }
     public AsyncRelayCommand GenerateServerBundleCommand { get; }
+    public RelayCommand CopyServerJsonCommand { get; }
+    public RelayCommand CopyDeployCmdsCommand { get; }
+    public RelayCommand SaveServerBundleCommand { get; }
     public AsyncRelayCommand InstallServiceCommand { get; }
     public AsyncRelayCommand UninstallServiceCommand { get; }
     public RelayCommand ApplyIdBypassPresetCommand { get; }
     public RelayCommand ApplyStreamingBypassPresetCommand { get; }
     public RelayCommand ClearBypassDomainsCommand { get; }
+    public RelayCommand SaveProfileEditsCommand { get; }
+    public RelayCommand<VpnProfile> ToggleFavoriteCommand { get; }
+    public RelayCommand<string> SetServerFilterCommand { get; }
+    public RelayCommand CopyErrorCommand { get; }
+    public AsyncRelayCommand RetryConnectCommand { get; }
+    public RelayCommand CopyBridgeTokenCommand { get; }
+    public AsyncRelayCommand RotateBridgeTokenCommand { get; }
+    public RelayCommand CopyLogsCommand { get; }
+    public RelayCommand ExportLogsCommand { get; }
+    public RelayCommand ClearLogsCommand { get; }
     public AsyncRelayCommand AddBlockedAppCommand { get; }
     public AsyncRelayCommand AddVpnOnlyAppCommand { get; }
+    public RelayCommand<AppGuardRuleItem> RemoveAppGuardItemCommand { get; }
+    public RelayCommand<AppGuardRuleItem> ToggleAppGuardModeCommand { get; }
     public AsyncRelayCommand ClearAppGuardCommand { get; }
     public AsyncRelayCommand ApplyShieldDomainsCommand { get; }
     public RelayCommand AuditSmartAppCommand { get; }
     public RelayCommand UnblockMotwCommand { get; }
+
+    public PointCollection RxSparklinePoints { get => _rxSparklinePoints; private set => SetProperty(ref _rxSparklinePoints, value); }
+    public PointCollection TxSparklinePoints { get => _txSparklinePoints; private set => SetProperty(ref _txSparklinePoints, value); }
+    public PointCollection RxSparklineFill { get => _rxSparklineFill; private set => SetProperty(ref _rxSparklineFill, value); }
+    public double SpeedProgressFraction { get => _speedProgressFraction; set => SetProperty(ref _speedProgressFraction, value); }
+    public string SpeedLiveMbpsText { get => _speedLiveMbpsText; set => SetProperty(ref _speedLiveMbpsText, value); }
+    public string BridgeTokenText { get => _bridgeTokenText; set { if (SetProperty(ref _bridgeTokenText, value)) CopyBridgeTokenCommand?.RaiseCanExecuteChanged(); } }
+    public string EditProfileName { get => _editProfileName; set => SetProperty(ref _editProfileName, value); }
+    public string EditProfileEndpoint { get => _editProfileEndpoint; set => SetProperty(ref _editProfileEndpoint, value); }
+    public string AllowlistDomainsText { get => _allowlistDomainsText; set => SetProperty(ref _allowlistDomainsText, value); }
+    public IReadOnlyList<string> LogFilterLevels { get; } = ["All", "Info", "Warn", "Error"];
+
+    public string LogFilterLevel
+    {
+        get => _logFilterLevel;
+        set { if (SetProperty(ref _logFilterLevel, value)) FilteredLogs.Refresh(); }
+    }
+
+    public string LogSearchText
+    {
+        get => _logSearchText;
+        set { if (SetProperty(ref _logSearchText, value)) FilteredLogs.Refresh(); }
+    }
+
+    public string ServerSearchText
+    {
+        get => _serverSearchText;
+        set { if (SetProperty(ref _serverSearchText, value)) FilteredProfiles.Refresh(); }
+    }
+
+    public string ServerFilterMode
+    {
+        get => _serverFilterMode;
+        set { if (SetProperty(ref _serverFilterMode, value)) FilteredProfiles.Refresh(); }
+    }
+
+    public bool BlockAds
+    {
+        get => _blockAds;
+        set { if (SetProperty(ref _blockAds, value)) { _protection.BlockAds = value; _ = SyncShieldToCoreAsync(); } }
+    }
+
+    public bool BlockTrackers
+    {
+        get => _blockTrackers;
+        set { if (SetProperty(ref _blockTrackers, value)) { _protection.BlockTrackers = value; _ = SyncShieldToCoreAsync(); } }
+    }
+
+    public bool BlockTelemetry
+    {
+        get => _blockTelemetry;
+        set { if (SetProperty(ref _blockTelemetry, value)) { _protection.BlockTelemetry = value; _ = SyncShieldToCoreAsync(); } }
+    }
+
+    public bool BlockMalware
+    {
+        get => _blockMalware;
+        set { if (SetProperty(ref _blockMalware, value)) { _protection.BlockMalware = value; _ = SyncShieldToCoreAsync(); } }
+    }
+
+    public bool MinimizeToTrayOnClose
+    {
+        get => _minimizeToTrayOnClose;
+        set { if (SetProperty(ref _minimizeToTrayOnClose, value)) { _settings.MinimizeToTrayOnClose = value; _settingsStore.Save(_settings); } }
+    }
+
+    public bool StartWithWindows
+    {
+        get => _startWithWindows;
+        set
+        {
+            if (SetProperty(ref _startWithWindows, value))
+            {
+                _settings.StartWithWindows = value;
+                _settingsStore.Save(_settings);
+                ApplyWindowsStartupRegistry(value);
+            }
+        }
+    }
+
+    public bool AutoConnectOnLaunch
+    {
+        get => _autoConnectOnLaunch;
+        set { if (SetProperty(ref _autoConnectOnLaunch, value)) { _settings.AutoConnectOnLaunch = value; _settingsStore.Save(_settings); } }
+    }
+
+    private ShieldCategoriesDto CurrentShieldCategories() => new()
+    {
+        Ads = _blockAds,
+        Trackers = _blockTrackers,
+        Telemetry = _blockTelemetry,
+        Malware = _blockMalware
+    };
+
+    private bool FilterProfilePredicate(object obj)
+    {
+        if (obj is not VpnProfile p) return false;
+        if (string.Equals(_serverFilterMode, "WG", StringComparison.OrdinalIgnoreCase) && p.IsOpenVpn) return false;
+        if (string.Equals(_serverFilterMode, "OVPN", StringComparison.OrdinalIgnoreCase) && !p.IsOpenVpn) return false;
+        if (string.Equals(_serverFilterMode, "Fav", StringComparison.OrdinalIgnoreCase) && !p.IsFavorite) return false;
+        if (!string.IsNullOrWhiteSpace(_serverSearchText))
+        {
+            string q = _serverSearchText.Trim();
+            if (!p.Name.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                !p.Endpoint.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                !p.Region.Contains(q, StringComparison.OrdinalIgnoreCase) &&
+                !p.CountryCode.Contains(q, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private bool FilterLogPredicate(object obj)
+    {
+        if (obj is not string line) return false;
+        if (_logFilterLevel == "Error" && !line.Contains("[error]", StringComparison.OrdinalIgnoreCase)) return false;
+        if (_logFilterLevel == "Warn" && !line.Contains("[warn]", StringComparison.OrdinalIgnoreCase)) return false;
+        if (_logFilterLevel == "Info" && (line.Contains("[error]", StringComparison.OrdinalIgnoreCase) || line.Contains("[warn]", StringComparison.OrdinalIgnoreCase))) return false;
+        if (!string.IsNullOrWhiteSpace(_logSearchText) && !line.Contains(_logSearchText.Trim(), StringComparison.OrdinalIgnoreCase)) return false;
+        return true;
+    }
+
+    private void UpdateSparklinePoints()
+    {
+        var rxArr = _rxHistory.ToArray();
+        var txArr = _txHistory.ToArray();
+        double maxVal = Math.Max(1.0, rxArr.Concat(txArr).Max());
+        var rxPts = new PointCollection(rxArr.Length);
+        var txPts = new PointCollection(txArr.Length);
+        var fillPts = new PointCollection(rxArr.Length + 2) { new System.Windows.Point(0, SparklineHeight) };
+
+        for (int i = 0; i < rxArr.Length; i++)
+        {
+            double x = (i / (double)Math.Max(1, rxArr.Length - 1)) * SparklineWidth;
+            double ry = SparklineHeight - Math.Clamp(rxArr[i] / maxVal, 0, 1) * (SparklineHeight - 4) - 2;
+            double ty = SparklineHeight - Math.Clamp(txArr[i] / maxVal, 0, 1) * (SparklineHeight - 4) - 2;
+            rxPts.Add(new System.Windows.Point(x, ry));
+            txPts.Add(new System.Windows.Point(x, ty));
+            fillPts.Add(new System.Windows.Point(x, ry));
+        }
+        fillPts.Add(new System.Windows.Point(SparklineWidth, SparklineHeight));
+        rxPts.Freeze();
+        txPts.Freeze();
+        fillPts.Freeze();
+        RxSparklinePoints = rxPts;
+        TxSparklinePoints = txPts;
+        RxSparklineFill = fillPts;
+    }
+
+    private void PushSparklineSample(double rxMbps, double txMbps)
+    {
+        _rxHistory.Enqueue(Math.Max(0, rxMbps));
+        _txHistory.Enqueue(Math.Max(0, txMbps));
+        while (_rxHistory.Count > SparklineSamples) _rxHistory.Dequeue();
+        while (_txHistory.Count > SparklineSamples) _txHistory.Dequeue();
+        UpdateSparklinePoints();
+    }
+
+    private void ToggleFavoriteProfile(VpnProfile? p)
+    {
+        if (p is null) return;
+        p.IsFavorite = !p.IsFavorite;
+        _store.SaveAll(Profiles);
+        FilteredProfiles.Refresh();
+    }
+
+    private void SaveProfileEdits()
+    {
+        if (SelectedProfile is null) return;
+        string name = EditProfileName.Trim();
+        string ep = EditProfileEndpoint.Trim();
+        if (!string.IsNullOrWhiteSpace(name)) SelectedProfile.Name = name;
+        if (!string.IsNullOrWhiteSpace(ep) && ep.Contains(':')) SelectedProfile.Endpoint = ep;
+        _store.SaveAll(Profiles);
+        _ = SyncCatalogToCoreAsync();
+        OnPropertyChanged(nameof(HeroSubText));
+        AppendLog($"Saved edits for profile '{SelectedProfile.Name}' ({SelectedProfile.Endpoint}).");
+    }
+
+    private static void CopyToClipboard(string text, string label)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+        try { System.Windows.Clipboard.SetText(text); } catch { }
+    }
+
+    private void SaveServerBundleFiles()
+    {
+        if (string.IsNullOrWhiteSpace(GeneratedServerJson)) return;
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            FileName = "server.json",
+            Filter = "JSON Config (*.json)|*.json"
+        };
+        if (dlg.ShowDialog() == true)
+        {
+            System.IO.File.WriteAllText(dlg.FileName, GeneratedServerJson);
+            AppendLog($"Saved self-hosted server config to '{dlg.FileName}'.");
+        }
+    }
+
+    private void ExportLogsToFile()
+    {
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            FileName = $"vortuvpn-{DateTime.Now:yyyyMMdd-HHmmss}.log",
+            Filter = "Log File (*.log)|*.log|Text (*.txt)|*.txt"
+        };
+        if (dlg.ShowDialog() == true)
+        {
+            System.IO.File.WriteAllLines(dlg.FileName, Logs);
+            AppendLog($"Exported activity log to '{dlg.FileName}'.");
+        }
+    }
+
+    private void ApplyWindowsStartupRegistry(bool enable)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", writable: true);
+            if (key is null) return;
+            if (enable)
+            {
+                string? exe = Environment.ProcessPath;
+                if (!string.IsNullOrWhiteSpace(exe))
+                    key.SetValue("VortuVPN", $"\"{exe}\"");
+            }
+            else
+            {
+                key.DeleteValue("VortuVPN", throwOnMissingValue: false);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[warn] Could not update Windows startup entry: {ex.Message}");
+        }
+    }
+
+    private async Task AutoConnectAfterDelayAsync()
+    {
+        await Task.Delay(1800, _cts.Token);
+        if (!_disposed && !IsConnected && !IsConnecting && SelectedProfile is not null)
+        {
+            var disp = System.Windows.Application.Current?.Dispatcher;
+            if (disp is not null)
+            {
+                await disp.InvokeAsync(() => { if (ConnectToggleCommand.CanExecute(null)) ConnectToggleCommand.Execute(null); });
+            }
+        }
+    }
+
+    private async Task RotateBridgeTokenAsync()
+    {
+        try
+        {
+            if (!await TunnelManager.IsPipeReachableAsync(_cts.Token))
+            {
+                AppendLog("[warn] Start vortuvpn-core (connect or install service) to rotate the pairing token.");
+                return;
+            }
+            BridgeTokenText = await _tunnel.Ipc.RotateBridgeTokenAsync(_cts.Token);
+            AppendLog("Rotated browser extension pairing token. Update it inside the Chrome Extension.");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[warn] Could not rotate pairing token: {ex.Message}");
+        }
+    }
+
+    private async Task RemoveAppGuardItemAsync(AppGuardRuleItem? item)
+    {
+        if (item is null) return;
+        _protection.BlockedApps.RemoveAll(x => string.Equals(x, item.Path, StringComparison.OrdinalIgnoreCase));
+        _protection.VpnOnlyApps.RemoveAll(x => string.Equals(x, item.Path, StringComparison.OrdinalIgnoreCase));
+        _protectionStore.Save(_protection);
+        RefreshAppGuardText();
+        await SyncAppGuardToCoreAsync();
+    }
+
+    private async Task ToggleAppGuardModeAsync(AppGuardRuleItem? item)
+    {
+        if (item is null) return;
+        _protection.BlockedApps.RemoveAll(x => string.Equals(x, item.Path, StringComparison.OrdinalIgnoreCase));
+        _protection.VpnOnlyApps.RemoveAll(x => string.Equals(x, item.Path, StringComparison.OrdinalIgnoreCase));
+        if (item.VpnOnly) _protection.BlockedApps.Add(item.Path);
+        else _protection.VpnOnlyApps.Add(item.Path);
+        _protectionStore.Save(_protection);
+        RefreshAppGuardText();
+        await SyncAppGuardToCoreAsync();
+    }
 
     public string TunnelState
     {
@@ -216,7 +615,18 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public string UptimeText { get => _uptimeText; set => SetProperty(ref _uptimeText, value); }
     public string RttText { get => _rttText; set => SetProperty(ref _rttText, value); }
     public string ProxyBridgeText { get => _proxyBridgeText; set => SetProperty(ref _proxyBridgeText, value); }
-    public bool AutoReconnectEnabled { get => _autoReconnectEnabled; set => SetProperty(ref _autoReconnectEnabled, value); }
+    public bool AutoReconnectEnabled
+    {
+        get => _autoReconnectEnabled;
+        set
+        {
+            if (SetProperty(ref _autoReconnectEnabled, value))
+            {
+                _settings.AutoReconnectEnabled = value;
+                _settingsStore.Save(_settings);
+            }
+        }
+    }
 
     public bool ThreatShieldEnabled
     {
@@ -262,9 +672,14 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         get => _killSwitchEnabled;
         set
         {
-            if (SetProperty(ref _killSwitchEnabled, value) && IsConnected)
+            if (SetProperty(ref _killSwitchEnabled, value))
             {
-                _ = ApplyLiveKillSwitchAsync(value);
+                _settings.KillSwitchEnabled = value;
+                _settingsStore.Save(_settings);
+                if (IsConnected)
+                {
+                    _ = ApplyLiveKillSwitchAsync(value);
+                }
             }
         }
     }
@@ -307,8 +722,22 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         {
             if (SetProperty(ref _selectedProfile, value))
             {
+                if (value is not null)
+                {
+                    _settings.LastSelectedProfileId = value.Id;
+                    _settingsStore.Save(_settings);
+                    EditProfileName = value.Name;
+                    EditProfileEndpoint = value.Endpoint;
+                }
+                else
+                {
+                    EditProfileName = string.Empty;
+                    EditProfileEndpoint = string.Empty;
+                }
                 DeleteProfileCommand?.RaiseCanExecuteChanged();
                 ExportConfCommand?.RaiseCanExecuteChanged();
+                SaveProfileEditsCommand?.RaiseCanExecuteChanged();
+                RetryConnectCommand?.RaiseCanExecuteChanged();
                 ApplyIdBypassPresetCommand?.RaiseCanExecuteChanged();
                 ApplyStreamingBypassPresetCommand?.RaiseCanExecuteChanged();
                 ClearBypassDomainsCommand?.RaiseCanExecuteChanged();
@@ -559,6 +988,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         TunnelState = "Error";
         WarpBadge = "Direct ISP";
         OnPropertyChanged(nameof(HeroSubText));
+        CopyErrorCommand?.RaiseCanExecuteChanged();
+        RetryConnectCommand?.RaiseCanExecuteChanged();
         AppendLog($"[error] {_lastErrorText}");
         return false;
     }
@@ -613,6 +1044,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                     AppGuardEnabled ? _protection.BlockedApps : [],
                     AppGuardEnabled ? _protection.VpnOnlyApps : [],
                     ParseCustomDomains(CustomBlockedDomainsText),
+                    ParseCustomDomains(AllowlistDomainsText),
+                    CurrentShieldCategories(),
                     attemptCts.Token);
                 if (attemptCts.IsCancellationRequested)
                 {
@@ -719,8 +1152,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private async Task SyncShieldToCoreAsync()
     {
         var custom = ParseCustomDomains(CustomBlockedDomainsText);
+        var allow = ParseCustomDomains(AllowlistDomainsText);
+        var cats = CurrentShieldCategories();
         _protection.ThreatShieldEnabled = ThreatShieldEnabled;
         _protection.CustomBlockedDomains = custom;
+        _protection.AllowlistDomains = allow;
+        _protection.BlockAds = cats.Ads;
+        _protection.BlockTrackers = cats.Trackers;
+        _protection.BlockTelemetry = cats.Telemetry;
+        _protection.BlockMalware = cats.Malware;
         _protectionStore.Save(_protection);
 
         try
@@ -730,9 +1170,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 ShieldSummary = ThreatShieldEnabled ? "Armed on connect (Standby)" : "Disabled";
                 return;
             }
-            var res = await _tunnel.Ipc.SetShieldAsync(ThreatShieldEnabled, custom, _cts.Token);
+            var res = await _tunnel.Ipc.SetShieldAsync(ThreatShieldEnabled, custom, allow, cats, _cts.Token);
             ApplyShieldStats(res);
-            AppendLog($"Threat & Tracker Shield {(res.Enabled ? "enabled" : "disabled")} ({res.BuiltInRuleCount + res.CustomRuleCount} rules, {res.BlockedHits} hits).");
+            AppendLog($"Threat & Tracker Shield {(res.Enabled ? "enabled" : "disabled")} ({res.BuiltInRuleCount + res.CustomRuleCount} rules, {res.AllowlistCount} allowlisted, {res.BlockedHits} hits).");
         }
         catch (Exception ex)
         {
@@ -811,9 +1251,18 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void RefreshAppGuardText()
     {
+        AppGuardItems.Clear();
         var lines = new List<string>();
-        foreach (var b in _protection.BlockedApps) lines.Add($"[BLOCK ALL] {b}");
-        foreach (var v in _protection.VpnOnlyApps) lines.Add($"[VPN-ONLY]  {v}");
+        foreach (var b in _protection.BlockedApps)
+        {
+            AppGuardItems.Add(new AppGuardRuleItem { Path = b, VpnOnly = false });
+            lines.Add($"[BLOCK ALL] {b}");
+        }
+        foreach (var v in _protection.VpnOnlyApps)
+        {
+            AppGuardItems.Add(new AppGuardRuleItem { Path = v, VpnOnly = true });
+            lines.Add($"[VPN-ONLY]  {v}");
+        }
         AppGuardRulesText = lines.Count == 0
             ? "No apps configured. Add a .exe below to block internet or lock to VPN."
             : string.Join(Environment.NewLine, lines);
@@ -1343,6 +1792,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private void ExportSelectedConf()
     {
         if (SelectedProfile is null) return;
+        var confirm = System.Windows.MessageBox.Show(
+            $"Export '{SelectedProfile.Name}'?\n\nWarning: The exported file contains plaintext private keys or credentials. Store it securely.",
+            "VortuVPN — Export Profile",
+            MessageBoxButton.OKCancel,
+            MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.OK) return;
+
         bool isOvpn = SelectedProfile.IsOpenVpn;
         string content = isOvpn ? SelectedProfile.OvpnConfig : WireGuardConfigParser.Serialize(SelectedProfile);
         string ext = isOvpn ? ".ovpn" : ".conf";
@@ -1448,6 +1904,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
             GeneratedServerJson = bundle.ServerJson;
             GeneratedDeployCmds = bundle.DeployCommands;
+            CopyServerJsonCommand.RaiseCanExecuteChanged();
+            CopyDeployCmdsCommand.RaiseCanExecuteChanged();
+            SaveServerBundleCommand.RaiseCanExecuteChanged();
 
             Profiles.Insert(0, bundle.ClientProfile);
             if (!IsConnected && !IsConnecting)
@@ -1517,18 +1976,36 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private async Task RunSpeedTestAsync()
     {
         EnterBusy();
+        SpeedProgressFraction = 0.02;
+        SpeedLiveMbpsText = "Starting...";
         try
         {
             var progress = new Progress<string>(msg => SpeedProgressText = msg);
-            var res = await NetworkDiagnostics.RunRealSpeedTestAsync(progress);
+            var live = new Progress<(string Phase, double LiveMbps, double Fraction)>(u =>
+            {
+                SpeedProgressFraction = u.Fraction;
+                SpeedLiveMbpsText = u.Phase == "Done" ? "" : $"{u.Phase}: {u.LiveMbps:0.0} Mbps";
+            });
+            var res = await NetworkDiagnostics.RunRealSpeedTestAsync(progress, _cts.Token, live);
             SpeedDownText = $"{res.DownloadMbps:0.00} Mbps";
             SpeedUpText = $"{res.UploadMbps:0.00} Mbps";
             SpeedPingText = $"{res.PingMs:0.0} ms (±{res.JitterMs:0.0})";
+            SpeedProgressFraction = 1.0;
+            SpeedLiveMbpsText = string.Empty;
             SpeedProgressText = $"Completed via {res.EgressIp} [{res.Colo}] at {res.TimestampUtc.ToLocalTime():HH:mm:ss}";
+
+            _settings.SpeedTestHistory.Insert(0, res);
+            if (_settings.SpeedTestHistory.Count > 20) _settings.SpeedTestHistory.RemoveAt(_settings.SpeedTestHistory.Count - 1);
+            _settingsStore.Save(_settings);
+            SpeedHistory.Insert(0, SpeedHistoryRow.FromResult(res));
+            while (SpeedHistory.Count > 20) SpeedHistory.RemoveAt(SpeedHistory.Count - 1);
+
             AppendLog($"SpeedTest: ↓ {res.DownloadMbps:0.00} Mbps | ↑ {res.UploadMbps:0.00} Mbps | Ping {res.PingMs:0.0} ms | IP {res.EgressIp}");
         }
         catch (Exception ex)
         {
+            SpeedProgressFraction = 0;
+            SpeedLiveMbpsText = string.Empty;
             SpeedProgressText = $"Speed test failed: {ex.Message}";
             AppendLog($"[error] Speed test failed: {ex.Message}");
         }
@@ -1600,6 +2077,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                     {
                         await SyncCatalogToCoreAsync();
                     }
+                    if (BridgeTokenText.Length != 48)
+                    {
+                        try
+                        {
+                            string tok = await _tunnel.Ipc.GetBridgeTokenAsync(ct);
+                            if (!string.IsNullOrWhiteSpace(tok)) BridgeTokenText = tok;
+                        }
+                        catch { }
+                    }
 
                     if (!string.IsNullOrWhiteSpace(st.RequestedProfileId) && !IsBusy)
                     {
@@ -1648,15 +2134,23 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                         }
                     }
 
+                    bool isStaleWg = string.Equals(st.State, "Connected", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(st.Protocol, "WireGuard", StringComparison.OrdinalIgnoreCase) &&
+                        st.LastHandshakeUnix > 0 &&
+                        (DateTimeOffset.UtcNow.ToUnixTimeSeconds() - st.LastHandshakeUnix) > 180;
+
                     if (AutoReconnectEnabled && _tunnel.DesiredConnected &&
-                        string.Equals(st.State, "Disconnected", StringComparison.OrdinalIgnoreCase) &&
+                        (string.Equals(st.State, "Disconnected", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(st.State, "Error", StringComparison.OrdinalIgnoreCase) ||
+                         isStaleWg) &&
                         _tunnel.ActiveProfile is not null && !IsBusy &&
                         DateTime.UtcNow >= _nextReconnectUtc)
                     {
                         _reconnectAttempts++;
                         int backoffSec = Math.Min(60, 5 * (1 << Math.Min(3, _reconnectAttempts - 1)));
                         _nextReconnectUtc = DateTime.UtcNow.AddSeconds(backoffSec);
-                        AppendLog($"[watchdog] Unexpected disconnect detected; auto-reconnect attempt #{_reconnectAttempts} (next retry >= {backoffSec}s)...");
+                        string reason = isStaleWg ? "stale WireGuard handshake (>180s)" : $"state={st.State}";
+                        AppendLog($"[watchdog] Reconnect triggered ({reason}); attempt #{_reconnectAttempts} (next retry >= {backoffSec}s)...");
                         EnterBusy();
                         try
                         {
@@ -1667,6 +2161,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                                 AppGuardEnabled ? _protection.BlockedApps : [],
                                 AppGuardEnabled ? _protection.VpnOnlyApps : [],
                                 ParseCustomDomains(CustomBlockedDomainsText),
+                                ParseCustomDomains(AllowlistDomainsText),
+                                CurrentShieldCategories(),
                                 ct);
                         }
                         catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -1749,6 +2245,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 AppGuardEnabled ? _protection.BlockedApps : [],
                 AppGuardEnabled ? _protection.VpnOnlyApps : [],
                 ParseCustomDomains(CustomBlockedDomainsText),
+                ParseCustomDomains(AllowlistDomainsText),
+                CurrentShieldCategories(),
                 _cts.Token);
             ApplyTunnelStatus(st);
             CheckDnsResolvers();
@@ -1818,6 +2316,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             double txMbps = (st.TxBps * 8.0) / 1_000_000.0;
             RxRateText = $"{rxMbps:0.00} Mbps";
             TxRateText = $"{txMbps:0.00} Mbps";
+            PushSparklineSample(rxMbps, txMbps);
             TotalTrafficText = $"{FormatBytes(st.RxBytes)} ↓ / {FormatBytes(st.TxBytes)} ↑";
 
             if (st.ConnectedSinceUnix > 0)
@@ -1836,7 +2335,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             }
             RxRateText = "0.00 Mbps";
             TxRateText = "0.00 Mbps";
+            PushSparklineSample(0, 0);
         }
+        CopyErrorCommand?.RaiseCanExecuteChanged();
+        RetryConnectCommand?.RaiseCanExecuteChanged();
     }
 
     private static string FormatBytes(ulong bytes)
@@ -1860,6 +2362,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         {
             Logs.Insert(0, line);
             while (Logs.Count > 250) Logs.RemoveAt(Logs.Count - 1);
+            CopyLogsCommand?.RaiseCanExecuteChanged();
+            ExportLogsCommand?.RaiseCanExecuteChanged();
         });
     }
 

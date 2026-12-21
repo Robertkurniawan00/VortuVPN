@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="VortuVPN"
         Icon="pack://application:,,,/Resources/vortuvpn.ico"
-        Height="620" Width="940" MinHeight="560" MinWidth="840"
+        Height="660" Width="980" MinHeight="580" MinWidth="880"
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource BgRoot}"
         Foreground="{StaticResource TextPrimary}"
@@ -17,11 +17,15 @@
             <Setter Property="Padding" Value="12,10" />
             <Setter Property="Margin" Value="0,2" />
             <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FocusVisualStyle" Value="{StaticResource CyanFocusVisual}" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="RadioButton">
                         <Border x:Name="Bd" Background="Transparent" CornerRadius="8" Padding="{TemplateBinding Padding}">
-                            <ContentPresenter VerticalAlignment="Center" />
+                            <Grid>
+                                <Border x:Name="ActiveBar" Width="3" CornerRadius="2" Background="#2DD4BF" HorizontalAlignment="Left" Margin="-12,1,0,1" Visibility="Collapsed" />
+                                <ContentPresenter VerticalAlignment="Center" />
+                            </Grid>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
@@ -30,6 +34,7 @@
                             </Trigger>
                             <Trigger Property="IsChecked" Value="True">
                                 <Setter TargetName="Bd" Property="Background" Value="#142C30" />
+                                <Setter TargetName="ActiveBar" Property="Visibility" Value="Visible" />
                                 <Setter Property="Foreground" Value="#2DD4BF" />
                                 <Setter Property="FontWeight" Value="SemiBold" />
                             </Trigger>
@@ -47,21 +52,24 @@
             <Setter Property="Padding" Value="16" />
         </Style>
 
-        <!-- Clean Circular Power Button -->
+        <!-- Clean Circular Power Button with Connecting Pulse Animation -->
         <Style TargetType="Button" x:Key="PowerCircleBtn">
-            <Setter Property="Width" Value="128" />
-            <Setter Property="Height" Value="128" />
+            <Setter Property="Width" Value="126" />
+            <Setter Property="Height" Value="126" />
             <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FocusVisualStyle" Value="{StaticResource CyanFocusVisual}" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
                         <Grid>
-                            <!-- Outer subtle halo -->
+                            <Ellipse x:Name="PulseRing" Stroke="#F59E0B" StrokeThickness="2" Opacity="0" RenderTransformOrigin="0.5,0.5">
+                                <Ellipse.RenderTransform>
+                                    <ScaleTransform x:Name="PulseScale" ScaleX="1" ScaleY="1" />
+                                </Ellipse.RenderTransform>
+                            </Ellipse>
                             <Ellipse x:Name="Halo" Stroke="#232E42" StrokeThickness="2" Fill="#111824" />
-                            <!-- Inner ring -->
                             <Ellipse x:Name="Inner" Margin="10" Fill="#161E2E" Stroke="#2C3A52" StrokeThickness="2" />
-                            <!-- Vector Power Icon -->
-                            <Viewbox Width="44" Height="44">
+                            <Viewbox Width="42" Height="42">
                                 <Canvas Width="24" Height="24">
                                     <Path x:Name="PowerArc"
                                           Data="M 18.36,6.64 A 9,9 0 1 1 5.64,6.64"
@@ -91,6 +99,18 @@
                                 <Setter TargetName="Inner" Property="Stroke" Value="#F59E0B" />
                                 <Setter TargetName="PowerArc" Property="Stroke" Value="#F59E0B" />
                                 <Setter TargetName="PowerStem" Property="Stroke" Value="#F59E0B" />
+                                <DataTrigger.EnterActions>
+                                    <BeginStoryboard x:Name="PulseSb">
+                                        <Storyboard RepeatBehavior="Forever">
+                                            <DoubleAnimation Storyboard.TargetName="PulseScale" Storyboard.TargetProperty="ScaleX" From="0.95" To="1.26" Duration="0:0:1.2" />
+                                            <DoubleAnimation Storyboard.TargetName="PulseScale" Storyboard.TargetProperty="ScaleY" From="0.95" To="1.26" Duration="0:0:1.2" />
+                                            <DoubleAnimation Storyboard.TargetName="PulseRing" Storyboard.TargetProperty="Opacity" From="0.65" To="0" Duration="0:0:1.2" />
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </DataTrigger.EnterActions>
+                                <DataTrigger.ExitActions>
+                                    <StopStoryboard BeginStoryboardName="PulseSb" />
+                                </DataTrigger.ExitActions>
                             </DataTrigger>
                             <Trigger Property="IsPressed" Value="True">
                                 <Setter TargetName="Inner" Property="Margin" Value="12" />
@@ -108,16 +128,19 @@
 
     <Grid TextElement.Foreground="{StaticResource TextPrimary}">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="196" />
+            <ColumnDefinition Width="204" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
-        <!-- Minimal Left Sidebar -->
+        <!-- Left Sidebar Navigation -->
         <Border Grid.Column="0" Background="{StaticResource BgSidebar}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,1,0" Padding="14,18">
             <DockPanel>
                 <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="6,2,6,26">
                     <Image Source="pack://application:,,,/Resources/vortuvpn.png" Width="30" Height="30" RenderOptions.BitmapScalingMode="HighQuality" Margin="0,0,10,0" />
-                    <TextBlock Text="VortuVPN" FontSize="17" FontWeight="SemiBold" VerticalAlignment="Center" Foreground="{StaticResource TextPrimary}" />
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="VortuVPN" FontSize="17" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" />
+                        <TextBlock Text="v1.2 · L3 Kernel" FontSize="10" Foreground="{StaticResource TextSecondary}" />
+                    </StackPanel>
                 </StackPanel>
 
                 <!-- Bottom Compact Status Pill -->
@@ -144,24 +167,50 @@
                             </Ellipse>
                             <TextBlock Text="{Binding TunnelState}" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" />
                         </StackPanel>
-                        <TextBlock Text="{Binding ProxyBridgeText}" FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding ProxyBridgeText}" FontSize="10.5" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0" TextTrimming="CharacterEllipsis" />
                     </StackPanel>
                 </Border>
 
-                <!-- Navigation -->
+                <!-- Navigation with Vector Icons -->
                 <StackPanel>
-                    <RadioButton Style="{StaticResource NavBtn}" Content="Home" IsChecked="True" Click="Nav_Click" Tag="Home" />
-                    <RadioButton Style="{StaticResource NavBtn}" Content="Servers" Click="Nav_Click" Tag="Servers" />
-                    <RadioButton Style="{StaticResource NavBtn}" Content="Speed Test" Click="Nav_Click" Tag="Speed" />
-                    <RadioButton Style="{StaticResource NavBtn}" Content="Settings" Click="Nav_Click" Tag="Settings" />
+                    <RadioButton Style="{StaticResource NavBtn}" IsChecked="True" Click="Nav_Click" Tag="Home" AutomationProperties.Name="Home tab">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Data="M 10,20 V 14 H 14 V 20 H 19 V 12 H 22 L 12,3 L 2,12 H 5 V 20 Z" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" Width="15" Height="15" Stretch="Uniform" Margin="0,0,10,0" />
+                            <TextBlock Text="Home" VerticalAlignment="Center" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" />
+                        </StackPanel>
+                    </RadioButton>
+                    <RadioButton Style="{StaticResource NavBtn}" Click="Nav_Click" Tag="Servers" AutomationProperties.Name="Servers tab">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Data="M 12,2 A 10,10 0 1 0 12,22 A 10,10 0 1 0 12,2 Z M 2,12 H 22 M 12,2 C 14.5,5 16,8.5 16,12 C 16,15.5 14.5,19 12,22 C 9.5,19 8,15.5 8,12 C 8,8.5 9.5,5 12,2 Z" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" StrokeThickness="1.7" Fill="Transparent" Width="15" Height="15" Stretch="Uniform" Margin="0,0,10,0" />
+                            <TextBlock Text="Servers" VerticalAlignment="Center" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" />
+                        </StackPanel>
+                    </RadioButton>
+                    <RadioButton Style="{StaticResource NavBtn}" Click="Nav_Click" Tag="Protection" AutomationProperties.Name="Protection tab">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Data="M 12,2 L 4,5 V 11 C 4,16.5 7.4,21.5 12,23 C 16.6,21.5 20,16.5 20,11 V 5 Z" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" StrokeThickness="1.7" Fill="Transparent" Width="15" Height="15" Stretch="Uniform" Margin="0,0,10,0" />
+                            <TextBlock Text="Protection" VerticalAlignment="Center" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" />
+                        </StackPanel>
+                    </RadioButton>
+                    <RadioButton Style="{StaticResource NavBtn}" Click="Nav_Click" Tag="Speed" AutomationProperties.Name="Speed Test tab">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Data="M 13,2 L 3,14 H 10 L 9,22 L 19,10 H 12 Z" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" Width="15" Height="15" Stretch="Uniform" Margin="0,0,10,0" />
+                            <TextBlock Text="Speed Test" VerticalAlignment="Center" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" />
+                        </StackPanel>
+                    </RadioButton>
+                    <RadioButton Style="{StaticResource NavBtn}" Click="Nav_Click" Tag="Settings" AutomationProperties.Name="Settings tab">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Data="M 12,8 A 4,4 0 1 0 12,16 A 4,4 0 1 0 12,8 Z M 19.4,13 A 7.6,7.6 0 0 0 19.4,11 L 21.5,9.4 L 19.5,6 L 17,7 A 7.5,7.5 0 0 0 15.2,6 L 14.8,3.3 H 10.8 L 10.4,6 A 7.5,7.5 0 0 0 8.6,7 L 6.1,6 L 4.1,9.4 L 6.2,11 A 7.6,7.6 0 0 0 6.2,13 L 4.1,14.6 L 6.1,18 L 8.6,17 A 7.5,7.5 0 0 0 10.4,18 L 10.8,20.7 H 14.8 L 15.2,18 A 7.5,7.5 0 0 0 17,17 L 19.5,18 L 21.5,14.6 Z" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" StrokeThickness="1.5" Fill="Transparent" Width="15" Height="15" Stretch="Uniform" Margin="0,0,10,0" />
+                            <TextBlock Text="Settings" VerticalAlignment="Center" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" />
+                        </StackPanel>
+                    </RadioButton>
                 </StackPanel>
             </DockPanel>
         </Border>
 
         <!-- Content Area -->
-        <Grid Grid.Column="1" Margin="22,20">
+        <Grid Grid.Column="1" Margin="20,18">
 
-            <!-- TAB 1: HOME (Clean 2-Column Figma VPN Layout) -->
+            <!-- TAB 1: HOME -->
             <Grid x:Name="TabHome">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="1.15*" />
@@ -169,11 +218,11 @@
                     <ColumnDefinition Width="1*" />
                 </Grid.ColumnDefinitions>
 
-                <!-- Left: Hero Power Circle + Live Traffic -->
+                <!-- Left: Hero Power Circle + Error Banner + Live Traffic Waveform -->
                 <Border Grid.Column="0" Style="{StaticResource Card}" Padding="20">
                     <DockPanel>
-                        <!-- Top Status -->
-                        <StackPanel DockPanel.Dock="Top" HorizontalAlignment="Center" Margin="0,4,0,0">
+                        <!-- Top Status + Actionable Error Banner -->
+                        <StackPanel DockPanel.Dock="Top" HorizontalAlignment="Center" Margin="0,2,0,0">
                             <TextBlock Text="{Binding HeroTitleText}" FontSize="22" FontWeight="SemiBold" HorizontalAlignment="Center">
                                 <TextBlock.Style>
                                     <Style TargetType="TextBlock">
@@ -189,7 +238,8 @@
                                     </Style>
                                 </TextBlock.Style>
                             </TextBlock>
-                            <Grid HorizontalAlignment="Center" MaxWidth="312" Margin="0,6,0,0">
+
+                            <Grid HorizontalAlignment="Center" MaxWidth="340" Margin="0,6,0,0">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
@@ -209,8 +259,7 @@
                                         </Style>
                                     </Image.Style>
                                 </Image>
-                                <TextBlock Grid.Column="1" Text="{Binding HeroSubText}" FontSize="12" TextAlignment="Center"
-                                           TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="52">
+                                <TextBlock Grid.Column="1" Text="{Binding HeroSubText}" FontSize="12" TextAlignment="Center" TextWrapping="Wrap">
                                     <TextBlock.Style>
                                         <Style TargetType="TextBlock">
                                             <Setter Property="Foreground" Value="{StaticResource TextSecondary}" />
@@ -223,12 +272,37 @@
                                     </TextBlock.Style>
                                 </TextBlock>
                             </Grid>
+
+                            <!-- Error Actions (Copy / Retry) -->
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,8,0,0"
+                                        Visibility="{Binding IsError, Converter={StaticResource BoolToVis}}">
+                                <Button Style="{StaticResource DangerBtn}" Content="Retry" Command="{Binding RetryConnectCommand}" Padding="10,4" FontSize="11" Margin="0,0,6,0" />
+                                <Button Style="{StaticResource SecondaryBtn}" Content="Copy Error" Command="{Binding CopyErrorCommand}" Padding="10,4" FontSize="11" />
+                            </StackPanel>
                         </StackPanel>
 
-                        <!-- Bottom Compact Speed Strip & Live Waveform -->
+                        <!-- Bottom Speed Strip + Live 40s Sparkline Waveform -->
                         <StackPanel DockPanel.Dock="Bottom">
-                            <Border Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="14,11">
+                            <Border Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="14,10">
                                 <StackPanel>
+                                    <!-- Live Rx/Tx Waveform -->
+                                    <Grid Height="44" Margin="0,0,0,8" ClipToBounds="True">
+                                        <Viewbox Stretch="Fill">
+                                            <Canvas Width="340" Height="44">
+                                                <Line X1="0" Y1="22" X2="340" Y2="22" Stroke="#1D2636" StrokeThickness="1" StrokeDashArray="3 3" />
+                                                <Polygon Points="{Binding RxSparklineFill}">
+                                                    <Polygon.Fill>
+                                                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                                            <GradientStop Color="#402DD4BF" Offset="0" />
+                                                            <GradientStop Color="#052DD4BF" Offset="1" />
+                                                        </LinearGradientBrush>
+                                                    </Polygon.Fill>
+                                                </Polygon>
+                                                <Polyline Points="{Binding TxSparklinePoints}" Stroke="#10B981" StrokeThickness="1.4" Opacity="0.8" />
+                                                <Polyline Points="{Binding RxSparklinePoints}" Stroke="#2DD4BF" StrokeThickness="1.8" />
+                                            </Canvas>
+                                        </Viewbox>
+                                    </Grid>
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*" />
@@ -238,21 +312,21 @@
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
                                         <StackPanel Grid.Column="0">
-                                            <TextBlock Text="DOWNLOAD" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" />
-                                            <TextBlock Text="{Binding RxRateText}" FontSize="14.5" FontWeight="SemiBold" Foreground="{StaticResource AccentCyan}" Margin="0,3,0,0" />
+                                            <TextBlock Text="DOWNLOAD" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" />
+                                            <TextBlock Text="{Binding RxRateText}" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource AccentCyan}" Margin="0,2,0,0" Typography.NumeralAlignment="Tabular" />
                                         </StackPanel>
                                         <Border Grid.Column="1" Background="#1F2838" Margin="0,2" />
                                         <StackPanel Grid.Column="2" HorizontalAlignment="Center">
-                                            <TextBlock Text="UPLOAD" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" HorizontalAlignment="Center" />
-                                            <TextBlock Text="{Binding TxRateText}" FontSize="14.5" FontWeight="SemiBold" Foreground="{StaticResource AccentEmerald}" Margin="0,3,0,0" HorizontalAlignment="Center" />
+                                            <TextBlock Text="UPLOAD" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" HorizontalAlignment="Center" />
+                                            <TextBlock Text="{Binding TxRateText}" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource AccentEmerald}" Margin="0,2,0,0" HorizontalAlignment="Center" Typography.NumeralAlignment="Tabular" />
                                         </StackPanel>
                                         <Border Grid.Column="3" Background="#1F2838" Margin="0,2" />
                                         <StackPanel Grid.Column="4" HorizontalAlignment="Right">
-                                            <TextBlock Text="LATENCY" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" HorizontalAlignment="Right" />
-                                            <TextBlock Text="{Binding RttText}" FontSize="14.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" Margin="0,3,0,0" HorizontalAlignment="Right" />
+                                            <TextBlock Text="LATENCY" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" HorizontalAlignment="Right" />
+                                            <TextBlock Text="{Binding RttText}" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" Margin="0,2,0,0" HorizontalAlignment="Right" Typography.NumeralAlignment="Tabular" />
                                         </StackPanel>
                                     </Grid>
-                                    <Border BorderBrush="#1C2433" BorderThickness="0,1,0,0" Margin="0,9,0,0" Padding="0,8,0,0">
+                                    <Border BorderBrush="#1C2433" BorderThickness="0,1,0,0" Margin="0,8,0,0" Padding="0,7,0,0">
                                         <DockPanel>
                                             <TextBlock DockPanel.Dock="Right" Text="{Binding WarpBadge}" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource AccentCyan}" VerticalAlignment="Center" />
                                             <TextBlock Text="{Binding TotalTrafficText}" FontSize="11" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" />
@@ -264,16 +338,18 @@
 
                         <!-- Center Power Button + IP Pill -->
                         <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-                            <Button Style="{StaticResource PowerCircleBtn}" Command="{Binding ConnectToggleCommand}" ToolTip="{Binding ConnectButtonLabel}" />
+                            <Button Style="{StaticResource PowerCircleBtn}" Command="{Binding ConnectToggleCommand}"
+                                    ToolTip="{Binding ConnectButtonLabel}" AutomationProperties.Name="Connect or disconnect VPN" />
 
-                            <TextBlock Text="{Binding UptimeText}" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}"
-                                       HorizontalAlignment="Center" Margin="0,12,0,10" />
+                            <TextBlock Text="{Binding UptimeText}" FontSize="15.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}"
+                                       Typography.NumeralAlignment="Tabular" HorizontalAlignment="Center" Margin="0,12,0,10" />
 
                             <Border Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="18" Padding="12,5">
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="{Binding IpSummaryPill}" FontSize="12" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center" />
                                     <Button Command="{Binding RefreshIpCommand}" Background="Transparent" BorderThickness="0"
-                                            Cursor="Hand" Margin="8,0,0,0" Padding="3" ToolTip="Refresh public IP &amp; GeoIP">
+                                            Cursor="Hand" Margin="8,0,0,0" Padding="3" ToolTip="Refresh public IP &amp; GeoIP"
+                                            AutomationProperties.Name="Refresh public IP">
                                         <Path Data="M 12,4 V 1 L 8,5 L 12,9 V 6 C 15.31,6 18,8.69 18,12 C 18,13.01 17.75,13.97 17.3,14.8 L 18.76,16.26 C 19.54,15.03 20,13.57 20,12 C 20,7.58 16.42,4 12,4 Z M 12,18 C 8.69,18 6,15.31 6,12 C 6,10.99 6.25,10.03 6.7,9.2 L 5.24,7.74 C 4.46,8.97 4,10.43 4,12 C 4,16.42 7.58,20 12,20 V 23 L 16,19 L 12,15 V 18 Z"
                                               Fill="{StaticResource AccentCyan}" Width="12" Height="12" Stretch="Uniform" />
                                     </Button>
@@ -283,7 +359,7 @@
                     </DockPanel>
                 </Border>
 
-                <!-- Right: Server Picker + Protection Switches -->
+                <!-- Right: Searchable Server Picker + Protection Switches -->
                 <Grid Grid.Column="2">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="*" />
@@ -291,52 +367,43 @@
                         <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
 
-                    <!-- Location / Server Picker Card -->
-                    <Border Grid.Row="0" Style="{StaticResource Card}" Padding="16">
+                    <Border Grid.Row="0" Style="{StaticResource Card}" Padding="14">
                         <DockPanel>
-                            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
-                                <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryBtn}" Command="{Binding RaceNodesCommand}"
-                                        Padding="10,4" FontSize="11.5" ToolTip="Test latency &amp; pick fastest server">
-                                    <StackPanel Orientation="Horizontal">
-                                        <Path Data="M 13,2 L 3,14 H 10 L 9,22 L 19,10 H 12 L 13,2 Z"
-                                              Fill="{StaticResource AccentCyan}" Width="11" Height="11" Stretch="Uniform" Margin="0,0,5,0" VerticalAlignment="Center" />
-                                        <TextBlock Text="Fastest" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </Button>
-                                <TextBlock Text="Locations" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
-                            </DockPanel>
+                            <StackPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                                <DockPanel Margin="0,0,0,8">
+                                    <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryBtn}" Command="{Binding RaceNodesCommand}"
+                                            Padding="10,4" FontSize="11.5" ToolTip="Test latency &amp; pick fastest server">
+                                        <StackPanel Orientation="Horizontal">
+                                            <Path Data="M 13,2 L 3,14 H 10 L 9,22 L 19,10 H 12 L 13,2 Z"
+                                                  Fill="{StaticResource AccentCyan}" Width="11" Height="11" Stretch="Uniform" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                            <TextBlock Text="Fastest" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Button>
+                                    <TextBlock Text="Locations" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                </DockPanel>
+
+                                <TextBox x:Name="ServerSearchBox" Style="{StaticResource DarkInput}" Padding="9,5" FontSize="12"
+                                         Text="{Binding ServerSearchText, UpdateSourceTrigger=PropertyChanged}"
+                                         Tag="Search country, name or IP (Ctrl+F)" Margin="0,0,0,6" />
+
+                                <StackPanel Orientation="Horizontal">
+                                    <RadioButton Style="{StaticResource FilterChip}" Content="All" IsChecked="True" Command="{Binding SetServerFilterCommand}" CommandParameter="All" />
+                                    <RadioButton Style="{StaticResource FilterChip}" Content="WG" Command="{Binding SetServerFilterCommand}" CommandParameter="WG" />
+                                    <RadioButton Style="{StaticResource FilterChip}" Content="OVPN" Command="{Binding SetServerFilterCommand}" CommandParameter="OVPN" />
+                                    <RadioButton Style="{StaticResource FilterChip}" Content="★ Fav" Command="{Binding SetServerFilterCommand}" CommandParameter="Fav" />
+                                </StackPanel>
+                            </StackPanel>
 
                             <Grid>
-                                <!-- Populated Server List -->
-                                <ListBox ItemsSource="{Binding Profiles}" SelectedItem="{Binding SelectedProfile}"
-                                         Background="Transparent" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                                    <ListBox.ItemTemplate>
-                                        <DataTemplate>
-                                            <DockPanel>
-                                                <Image Source="{Binding FlagUri}" DockPanel.Dock="Left" Width="26" Height="18"
-                                                       Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"
-                                                       VerticalAlignment="Center" Margin="0,0,10,0" />
-                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
-                                                    <Border Background="#111620" BorderBrush="#283347" BorderThickness="1" CornerRadius="4" Padding="5,1" Margin="0,0,6,0">
-                                                        <TextBlock Text="{Binding ProtocolBadge}" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" />
-                                                    </Border>
-                                                    <TextBlock Text="{Binding LatencyLabel}" FontSize="11.5"
-                                                               Foreground="{StaticResource AccentCyan}" VerticalAlignment="Center" />
-                                                </StackPanel>
-                                                <StackPanel VerticalAlignment="Center">
-                                                    <TextBlock Text="{Binding Name}" FontSize="12.5" FontWeight="Medium" TextTrimming="CharacterEllipsis" />
-                                                    <TextBlock Text="{Binding Endpoint}" FontSize="11" Foreground="{StaticResource TextSecondary}" />
-                                                </StackPanel>
-                                            </DockPanel>
-                                        </DataTemplate>
-                                    </ListBox.ItemTemplate>
-                                </ListBox>
+                                <ListBox ItemsSource="{Binding FilteredProfiles}" SelectedItem="{Binding SelectedProfile}"
+                                         ItemTemplate="{StaticResource ProfileListItemTemplate}"
+                                         MouseDoubleClick="LocationList_DoubleClick"
+                                         Background="Transparent" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled" />
 
-                                <!-- Clean First-Launch Empty State CTA -->
                                 <Border Visibility="{Binding HasNoProfiles, Converter={StaticResource BoolToVis}}"
-                                        Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="18">
+                                        Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="16">
                                     <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-                                        <TextBlock Text="No servers added" FontSize="13.5" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,0,0,12" />
+                                        <TextBlock Text="No servers added" FontSize="13.5" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,0,0,10" />
                                         <Button Style="{StaticResource PrimaryBtn}" Content="+ Get Free WARP (WG)" Command="{Binding ProvisionFleetCommand}" Margin="0,0,0,8" />
                                         <Button Style="{StaticResource SecondaryBtn}" Content="+ Multi-Country OpenVPN" Command="{Binding ProvisionOpenVpnFleetCommand}" />
                                     </StackPanel>
@@ -345,15 +412,15 @@
                         </DockPanel>
                     </Border>
 
-                    <!-- Clean Protection Toggles -->
-                    <Border Grid.Row="2" Style="{StaticResource Card}" Padding="16,12">
+                    <!-- Compact Protection Toggles -->
+                    <Border Grid.Row="2" Style="{StaticResource Card}" Padding="14,11">
                         <StackPanel>
-                            <TextBlock Text="Protection" FontSize="13.5" FontWeight="SemiBold" Margin="0,0,0,6" />
-                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="Kill-Switch (Block Leaks)" IsChecked="{Binding KillSwitchEnabled}" Margin="0,2" />
-                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="Bypass Local Network" IsChecked="{Binding SelectedBypassLan}" Margin="0,2" />
-                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="Auto-Reconnect" IsChecked="{Binding AutoReconnectEnabled}" Margin="0,2" />
-                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="Threat &amp; Ad Shield" IsChecked="{Binding ThreatShieldEnabled}" Margin="0,2" />
-                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="App Block Guard (WFP)" IsChecked="{Binding AppGuardEnabled}" Margin="0,2" />
+                            <TextBlock Text="Quick Protection" FontSize="13" FontWeight="SemiBold" Margin="0,0,0,4" />
+                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="Kill-Switch (Fail-Closed WFP)" IsChecked="{Binding KillSwitchEnabled}" Margin="0,1" />
+                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="Auto-Reconnect Watchdog" IsChecked="{Binding AutoReconnectEnabled}" Margin="0,1" />
+                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="Threat &amp; Ad Shield (DNS)" IsChecked="{Binding ThreatShieldEnabled}" Margin="0,1" />
+                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="App Block Guard (WFP)" IsChecked="{Binding AppGuardEnabled}" Margin="0,1" />
+                            <CheckBox Style="{StaticResource ToggleSwitch}" Content="Bypass LAN (This Profile)" IsChecked="{Binding SelectedBypassLan}" Margin="0,1" />
                         </StackPanel>
                     </Border>
                 </Grid>
@@ -396,56 +463,53 @@
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
 
+                        <!-- Saved Profiles + Full Profile Editor -->
                         <Border Grid.Column="0" Style="{StaticResource Card}">
                             <StackPanel>
                                 <DockPanel Margin="0,0,0,10">
                                     <TextBlock Text="Saved Profiles" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
                                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                                         <Button Style="{StaticResource SecondaryBtn}" Content="Export" Command="{Binding ExportConfCommand}" Padding="10,4" FontSize="11.5" Margin="0,0,6,0" />
-                                        <Button Style="{StaticResource SecondaryBtn}" Content="Delete" Command="{Binding DeleteProfileCommand}" Padding="10,4" FontSize="11.5" />
+                                        <Button Style="{StaticResource DangerBtn}" Content="Delete" Command="{Binding DeleteProfileCommand}" Padding="10,4" FontSize="11.5" />
                                     </StackPanel>
                                 </DockPanel>
                                 <ListBox ItemsSource="{Binding Profiles}" SelectedItem="{Binding SelectedProfile}"
+                                         ItemTemplate="{StaticResource ProfileListItemTemplate}"
                                          ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                                         Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" Height="210">
-                                    <ListBox.ItemTemplate>
-                                        <DataTemplate>
-                                            <DockPanel>
-                                                <Image Source="{Binding FlagUri}" DockPanel.Dock="Left" Width="24" Height="17"
-                                                       Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"
-                                                       VerticalAlignment="Center" Margin="0,0,10,0" />
-                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                                                    <Border Background="#161C28" BorderBrush="#283347" BorderThickness="1" CornerRadius="4" Padding="5,1" Margin="0,0,6,0">
-                                                        <TextBlock Text="{Binding ProtocolBadge}" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}" />
-                                                    </Border>
-                                                    <TextBlock Text="{Binding LatencyLabel}" Foreground="{StaticResource AccentCyan}" FontSize="11.5" VerticalAlignment="Center" />
-                                                </StackPanel>
-                                                <StackPanel>
-                                                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                                                    <TextBlock Text="{Binding Endpoint}" FontSize="11" Foreground="{StaticResource TextSecondary}" />
-                                                </StackPanel>
-                                            </DockPanel>
-                                        </DataTemplate>
-                                    </ListBox.ItemTemplate>
-                                </ListBox>
+                                         Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" Height="185" />
 
-                                <DockPanel Margin="0,12,0,4">
-                                    <TextBlock Text="Split-Tunnel Bypass" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" />
-                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                                        <Button Style="{StaticResource SecondaryBtn}" Content="ID Bank" Command="{Binding ApplyIdBypassPresetCommand}" Padding="7,3" FontSize="10.5" Margin="0,0,4,0" />
-                                        <Button Style="{StaticResource SecondaryBtn}" Content="Netflix/Stream" Command="{Binding ApplyStreamingBypassPresetCommand}" Padding="7,3" FontSize="10.5" Margin="0,0,4,0" />
-                                        <Button Style="{StaticResource SecondaryBtn}" Content="Clear" Command="{Binding ClearBypassDomainsCommand}" Padding="7,3" FontSize="10.5" />
+                                <Border BorderBrush="#1F2838" BorderThickness="0,1,0,0" Margin="0,12,0,0" Padding="0,10,0,0">
+                                    <StackPanel>
+                                        <DockPanel Margin="0,0,0,6">
+                                            <Button DockPanel.Dock="Right" Style="{StaticResource SecondaryBtn}" Content="Save Changes" Command="{Binding SaveProfileEditsCommand}" Padding="9,3" FontSize="11" />
+                                            <TextBlock Text="Edit Selected Profile" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        </DockPanel>
+                                        <UniformGrid Columns="2" Margin="0,0,0,8">
+                                            <TextBox Style="{StaticResource DarkInput}" Text="{Binding EditProfileName, UpdateSourceTrigger=PropertyChanged}" Tag="Profile Name" Margin="0,0,4,0" FontSize="11.5" />
+                                            <TextBox Style="{StaticResource DarkInput}" Text="{Binding EditProfileEndpoint, UpdateSourceTrigger=PropertyChanged}" Tag="host:port" Margin="4,0,0,0" FontSize="11.5" />
+                                        </UniformGrid>
+                                        <UniformGrid Columns="2" Margin="0,0,0,8">
+                                            <ComboBox ItemsSource="{Binding DnsPresetOptions}" SelectedItem="{Binding SelectedDnsPreset}" Margin="0,0,4,0" FontSize="11.5" />
+                                            <ComboBox ItemsSource="{Binding MtuPresetOptions}" SelectedItem="{Binding SelectedMtuPreset}" Margin="4,0,0,0" FontSize="11.5" />
+                                        </UniformGrid>
+                                        <DockPanel Margin="0,2,0,4">
+                                            <TextBlock Text="Split-Tunnel Bypass" FontSize="11.5" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" />
+                                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                                <Button Style="{StaticResource SecondaryBtn}" Content="ID Bank" Command="{Binding ApplyIdBypassPresetCommand}" Padding="7,2" FontSize="10.5" Margin="0,0,4,0" />
+                                                <Button Style="{StaticResource SecondaryBtn}" Content="Stream" Command="{Binding ApplyStreamingBypassPresetCommand}" Padding="7,2" FontSize="10.5" Margin="0,0,4,0" />
+                                                <Button Style="{StaticResource SecondaryBtn}" Content="Clear" Command="{Binding ClearBypassDomainsCommand}" Padding="7,2" FontSize="10.5" />
+                                            </StackPanel>
+                                        </DockPanel>
+                                        <TextBox Style="{StaticResource DarkInput}" Text="{Binding SelectedBypassDomainsText, UpdateSourceTrigger=LostFocus}"
+                                                 Tag="e.g. bca.co.id, netflix.com" Margin="0,0,0,8" FontSize="11.5" />
+                                        <TextBox Style="{StaticResource DarkInput}" Text="{Binding SelectedObfsKey, UpdateSourceTrigger=PropertyChanged}"
+                                                 Tag="Anti-DPI Obfs Key (optional)" FontSize="11.5" />
                                     </StackPanel>
-                                </DockPanel>
-                                <TextBox Style="{StaticResource DarkInput}" Text="{Binding SelectedBypassDomainsText, UpdateSourceTrigger=LostFocus}"
-                                         Tag="e.g. bca.co.id, netflix.com" Margin="0,0,0,8" />
-
-                                <TextBlock Text="Anti-DPI Obfs Key (Optional)" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4" />
-                                <TextBox Style="{StaticResource DarkInput}" Text="{Binding SelectedObfsKey, UpdateSourceTrigger=PropertyChanged}"
-                                         Tag="Leave empty unless using VortuVPN server obfs" />
+                                </Border>
                             </StackPanel>
                         </Border>
 
+                        <!-- Import Card -->
                         <Border Grid.Column="2" Style="{StaticResource Card}">
                             <StackPanel>
                                 <DockPanel Margin="0,0,0,10">
@@ -460,19 +524,19 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <TextBox Grid.Column="0" Style="{StaticResource DarkInput}" Text="{Binding ImportSubscriptionUrl, UpdateSourceTrigger=PropertyChanged}"
-                                             Tag="https://... raw config or subscription URL" Margin="0,0,6,0" />
+                                             Tag="https://... raw config or subscription URL (HTTPS only)" Margin="0,0,6,0" />
                                     <Button Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Fetch" Command="{Binding ImportUrlCommand}" />
                                 </Grid>
                                 <UniformGrid Columns="2" Margin="0,0,0,8">
                                     <TextBox Style="{StaticResource DarkInput}" Text="{Binding ImportOvpnUsername, UpdateSourceTrigger=PropertyChanged}"
-                                             Tag="Username (optional)" Margin="0,0,4,0" />
-                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding ImportOvpnPassword, UpdateSourceTrigger=PropertyChanged}"
-                                             Tag="Password (optional)" Margin="4,0,0,0" />
+                                             Tag="OpenVPN Username" Margin="0,0,4,0" />
+                                    <PasswordBox Style="{StaticResource DarkPasswordInput}" PasswordChanged="ImportPasswordBox_PasswordChanged"
+                                                 ToolTip="OpenVPN Password (masked)" Margin="4,0,0,0" />
                                 </UniformGrid>
                                 <TextBox Style="{StaticResource DarkInput}" Text="{Binding ImportConfText, UpdateSourceTrigger=PropertyChanged}"
                                          Tag="Paste WireGuard [Interface]/[Peer] or OpenVPN .ovpn text..."
                                          VerticalContentAlignment="Top"
-                                         AcceptsReturn="True" VerticalScrollBarVisibility="Auto" Height="154" FontFamily="Consolas" FontSize="11.5" />
+                                         AcceptsReturn="True" VerticalScrollBarVisibility="Auto" Height="195" FontFamily="Consolas" FontSize="11.5" />
                                 <Button Style="{StaticResource PrimaryBtn}" Content="Import Config" Command="{Binding ImportConfCommand}" Margin="0,10,0,0" />
                             </StackPanel>
                         </Border>
@@ -480,19 +544,120 @@
                 </StackPanel>
             </ScrollViewer>
 
-            <!-- TAB 3: SPEED TEST -->
+            <!-- TAB 3: PROTECTION (App Guard, Threat Shield Categories + Allowlist, Smart App Control) -->
+            <ScrollViewer x:Name="TabProtection" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <!-- Interactive Per-App WFP Guard -->
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,10">
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <Button Style="{StaticResource SecondaryBtn}" Content="+ Block .exe" Command="{Binding AddBlockedAppCommand}" Margin="0,0,6,0" Padding="10,5" FontSize="11.5" />
+                                    <Button Style="{StaticResource SecondaryBtn}" Content="+ VPN-Only .exe" Command="{Binding AddVpnOnlyAppCommand}" Margin="0,0,6,0" Padding="10,5" FontSize="11.5" />
+                                    <Button Style="{StaticResource DangerBtn}" Content="Clear All" Command="{Binding ClearAppGuardCommand}" Padding="10,5" FontSize="11.5" />
+                                </StackPanel>
+                                <StackPanel>
+                                    <TextBlock Text="Per-App Kernel WFP Guard" FontSize="15" FontWeight="SemiBold" />
+                                    <TextBlock Text="{Binding AppGuardSummary}" FontSize="11.5" Foreground="{StaticResource AccentCyan}" Margin="0,2,0,0" />
+                                </StackPanel>
+                            </DockPanel>
+
+                            <ItemsControl ItemsSource="{Binding AppGuardItems}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="#111620" BorderBrush="#242E42" BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="0,0,0,6">
+                                            <DockPanel>
+                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Button Style="{StaticResource SecondaryBtn}" Content="{Binding ModeBadge}"
+                                                            Command="{Binding DataContext.ToggleAppGuardModeCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                            CommandParameter="{Binding}" Padding="8,3" FontSize="10.5" Margin="0,0,6,0"
+                                                            ToolTip="Click to toggle between BLOCK ALL and VPN-ONLY" />
+                                                    <Button Style="{StaticResource DangerBtn}" Content="×"
+                                                            Command="{Binding DataContext.RemoveAppGuardItemCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                            CommandParameter="{Binding}" Padding="8,2" FontSize="12" ToolTip="Remove rule" />
+                                                </StackPanel>
+                                                <StackPanel VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding FileName}" FontSize="12.5" FontWeight="SemiBold" />
+                                                    <TextBlock Text="{Binding Path}" FontSize="10.5" Foreground="{StaticResource TextSecondary}" TextTrimming="CharacterEllipsis" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Threat & Ad Shield with Categories + Blocklist + Allowlist -->
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,10">
+                                <Button DockPanel.Dock="Right" Style="{StaticResource PrimaryBtn}" Content="Apply Shield Rules" Command="{Binding ApplyShieldDomainsCommand}" Padding="12,6" FontSize="11.5" />
+                                <StackPanel>
+                                    <TextBlock Text="Threat &amp; Ad Shield (DNS + Proxy)" FontSize="15" FontWeight="SemiBold" />
+                                    <TextBlock Text="{Binding ShieldSummary}" FontSize="11.5" Foreground="{StaticResource AccentEmerald}" Margin="0,2,0,0" />
+                                </StackPanel>
+                            </DockPanel>
+
+                            <UniformGrid Columns="4" Margin="0,0,0,12">
+                                <CheckBox Style="{StaticResource ToggleSwitch}" Content="Ads" IsChecked="{Binding BlockAds}" Margin="0,0,10,0" />
+                                <CheckBox Style="{StaticResource ToggleSwitch}" Content="Trackers" IsChecked="{Binding BlockTrackers}" Margin="4,0,6,0" />
+                                <CheckBox Style="{StaticResource ToggleSwitch}" Content="Telemetry" IsChecked="{Binding BlockTelemetry}" Margin="4,0,6,0" />
+                                <CheckBox Style="{StaticResource ToggleSwitch}" Content="Malware" IsChecked="{Binding BlockMalware}" Margin="10,0,0,0" />
+                            </UniformGrid>
+
+                            <UniformGrid Columns="2" Margin="0,0,0,10">
+                                <StackPanel Margin="0,0,6,0">
+                                    <TextBlock Text="Custom Blocked Domains (comma-separated)" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4" />
+                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding CustomBlockedDomainsText, UpdateSourceTrigger=PropertyChanged}"
+                                             Tag="e.g. ads.example.com, tracker.test" />
+                                </StackPanel>
+                                <StackPanel Margin="6,0,0,0">
+                                    <TextBlock Text="Allowlist / Whitelist (overrides blocklist)" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4" />
+                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding AllowlistDomainsText, UpdateSourceTrigger=PropertyChanged}"
+                                             Tag="e.g. analytics.mysite.com" />
+                                </StackPanel>
+                            </UniformGrid>
+
+                            <TextBlock Text="Recent Blocked Hits" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4" />
+                            <TextBox Style="{StaticResource DarkInput}" Text="{Binding ShieldRecentText, Mode=OneWay}" IsReadOnly="True"
+                                     AcceptsReturn="True" Height="96" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Smart App Control & Binary Integrity -->
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,8">
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <Button Style="{StaticResource SecondaryBtn}" Content="Clear MOTW" Command="{Binding UnblockMotwCommand}" Padding="10,4" FontSize="11" Margin="0,0,6,0" />
+                                    <Button Style="{StaticResource SecondaryBtn}" Content="Audit Signatures" Command="{Binding AuditSmartAppCommand}" Padding="10,4" FontSize="11" />
+                                </StackPanel>
+                                <TextBlock Text="Windows Smart App Control &amp; Binary Integrity" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            </DockPanel>
+                            <TextBox Style="{StaticResource DarkInput}" Text="{Binding SmartAppAuditText, Mode=OneWay}" IsReadOnly="True"
+                                     AcceptsReturn="True" Height="110" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- TAB 4: SPEED TEST & DIAGNOSTICS -->
             <ScrollViewer x:Name="TabSpeed" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
                 <StackPanel>
                     <Border Style="{StaticResource Card}" Margin="0,0,0,14">
                         <StackPanel>
-                            <DockPanel Margin="0,0,0,14">
+                            <DockPanel Margin="0,0,0,10">
                                 <Button DockPanel.Dock="Right" Style="{StaticResource PrimaryBtn}" Content="Start Test" Command="{Binding RunSpeedTestCommand}" Margin="12,0,0,0" VerticalAlignment="Center" />
                                 <StackPanel>
-                                    <TextBlock Text="Speed Test" FontSize="16" FontWeight="SemiBold" />
-                                    <TextBlock Text="{Binding SpeedProgressText}" Foreground="{StaticResource TextSecondary}" FontSize="12"
-                                               TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="Speed Test" FontSize="16" FontWeight="SemiBold" />
+                                        <TextBlock Text="{Binding SpeedLiveMbpsText}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource AccentCyan}" Margin="12,2,0,0" />
+                                    </StackPanel>
+                                    <TextBlock Text="{Binding SpeedProgressText}" Foreground="{StaticResource TextSecondary}" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
                                 </StackPanel>
                             </DockPanel>
+                            <ProgressBar Height="5" Minimum="0" Maximum="1" Value="{Binding SpeedProgressFraction}" Background="#111620" Foreground="#2DD4BF" BorderThickness="0" Margin="0,0,0,12" />
                             <UniformGrid Columns="3">
                                 <Border Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="14" Margin="0,0,6,0">
                                     <StackPanel>
@@ -516,14 +681,41 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- Speed Test History -->
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <TextBlock Text="Recent Speed History (Direct vs VPN)" FontSize="13.5" FontWeight="SemiBold" Margin="0,0,0,8" />
+                            <ItemsControl ItemsSource="{Binding SpeedHistory}" MaxHeight="120">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid Margin="0,2">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="90" />
+                                                <ColumnDefinition Width="120" />
+                                                <ColumnDefinition Width="105" />
+                                                <ColumnDefinition Width="105" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="{Binding TimeText}" FontSize="11" Foreground="{StaticResource TextSecondary}" />
+                                            <TextBlock Grid.Column="1" Text="{Binding EgressText}" FontSize="11" FontFamily="Consolas" />
+                                            <TextBlock Grid.Column="2" Text="{Binding DownText}" FontSize="11" Foreground="{StaticResource AccentCyan}" FontWeight="SemiBold" />
+                                            <TextBlock Grid.Column="3" Text="{Binding UpText}" FontSize="11" Foreground="{StaticResource AccentEmerald}" FontWeight="SemiBold" />
+                                            <TextBlock Grid.Column="4" Text="{Binding PingText}" FontSize="11" HorizontalAlignment="Right" Foreground="{StaticResource TextSecondary}" />
+                                        </Grid>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </Border>
+
                     <Border Style="{StaticResource Card}" Margin="0,0,0,14">
                         <StackPanel>
                             <DockPanel Margin="0,0,0,8">
-                                <TextBlock Text="Streaming Readiness (Netflix · YouTube 4K · Disney+ · Twitch)" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                <TextBlock Text="Streaming Reachability Check" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
                                 <Button Style="{StaticResource SecondaryBtn}" Content="Check Streaming" Command="{Binding RunStreamingAuditCommand}" HorizontalAlignment="Right" Padding="10,4" FontSize="11.5" />
                             </DockPanel>
                             <TextBox Style="{StaticResource DarkInput}" Text="{Binding StreamingAuditText, Mode=OneWay}" IsReadOnly="True"
-                                     AcceptsReturn="True" Height="96" FontFamily="Consolas" FontSize="11.5" VerticalScrollBarVisibility="Auto" />
+                                     AcceptsReturn="True" Height="88" FontFamily="Consolas" FontSize="11.5" VerticalScrollBarVisibility="Auto" />
                         </StackPanel>
                     </Border>
 
@@ -534,7 +726,7 @@
                                 <Button Style="{StaticResource SecondaryBtn}" Content="Check" Command="{Binding CheckDnsCommand}" HorizontalAlignment="Right" Padding="10,4" FontSize="11.5" />
                             </DockPanel>
                             <TextBox Style="{StaticResource DarkInput}" Text="{Binding DnsSummaryText, Mode=OneWay}" IsReadOnly="True"
-                                     AcceptsReturn="True" Height="78" FontFamily="Consolas" FontSize="11.5" VerticalScrollBarVisibility="Auto" />
+                                     AcceptsReturn="True" Height="74" FontFamily="Consolas" FontSize="11.5" VerticalScrollBarVisibility="Auto" />
                         </StackPanel>
                     </Border>
 
@@ -545,13 +737,13 @@
                                 <Button Style="{StaticResource SecondaryBtn}" Content="Refresh" Command="{Binding RefreshRoutesCommand}" HorizontalAlignment="Right" Padding="10,4" FontSize="11.5" />
                             </DockPanel>
                             <TextBox Style="{StaticResource DarkInput}" Text="{Binding RouteTableText}" IsReadOnly="True"
-                                     AcceptsReturn="True" Height="160" FontFamily="Consolas" FontSize="11.5" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" />
+                                     AcceptsReturn="True" Height="140" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" />
                         </StackPanel>
                     </Border>
                 </StackPanel>
             </ScrollViewer>
 
-            <!-- TAB 4: SETTINGS, SELF-HOSTED & LOGS -->
+            <!-- TAB 5: SETTINGS, SELF-HOSTED & LOGS -->
             <ScrollViewer x:Name="TabSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
                 <StackPanel>
                     <Grid Margin="0,0,0,14">
@@ -561,15 +753,13 @@
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
 
-                        <!-- DNS & Speed MTU Tuning -->
+                        <!-- Persisted App Behavior -->
                         <Border Grid.Column="0" Style="{StaticResource Card}">
                             <StackPanel>
-                                <TextBlock Text="DNS &amp; Tunnel Tuning" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,12" />
-                                <TextBlock Text="DNS Resolver Preset" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4" />
-                                <ComboBox ItemsSource="{Binding DnsPresetOptions}" SelectedItem="{Binding SelectedDnsPreset}" Margin="0,0,0,12" />
-
-                                <TextBlock Text="Tunnel MTU (Packet Size)" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,4" />
-                                <ComboBox ItemsSource="{Binding MtuPresetOptions}" SelectedItem="{Binding SelectedMtuPreset}" />
+                                <TextBlock Text="General Preferences (Saved)" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,8" />
+                                <CheckBox Style="{StaticResource ToggleSwitch}" Content="Minimize to System Tray on Close" IsChecked="{Binding MinimizeToTrayOnClose}" Margin="0,2" />
+                                <CheckBox Style="{StaticResource ToggleSwitch}" Content="Start VortuVPN with Windows" IsChecked="{Binding StartWithWindows}" Margin="0,2" />
+                                <CheckBox Style="{StaticResource ToggleSwitch}" Content="Auto-Connect Last Server on Launch" IsChecked="{Binding AutoConnectOnLaunch}" Margin="0,2" />
                             </StackPanel>
                         </Border>
 
@@ -578,7 +768,7 @@
                             <StackPanel>
                                 <TextBlock Text="Background Service (Zero-UAC)" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,6" />
                                 <TextBlock Text="{Binding ServiceStatusText}" FontSize="12.5" Foreground="{StaticResource AccentCyan}" Margin="0,0,0,4" />
-                                <TextBlock Text="{Binding AdapterInfo}" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,14" />
+                                <TextBlock Text="{Binding AdapterInfo}" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,12" />
                                 <UniformGrid Columns="2">
                                     <Button Style="{StaticResource PrimaryBtn}" Content="Install Service" Command="{Binding InstallServiceCommand}" Margin="0,0,6,0" />
                                     <Button Style="{StaticResource SecondaryBtn}" Content="Remove Service" Command="{Binding UninstallServiceCommand}" Margin="6,0,0,0" />
@@ -587,10 +777,31 @@
                         </Border>
                     </Grid>
 
+                    <!-- Browser Extension Pairing Token -->
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,6">
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <Button Style="{StaticResource SecondaryBtn}" Content="Copy Token" Command="{Binding CopyBridgeTokenCommand}" Padding="10,4" FontSize="11.5" Margin="0,0,6,0" />
+                                    <Button Style="{StaticResource SecondaryBtn}" Content="Rotate" Command="{Binding RotateBridgeTokenCommand}" Padding="10,4" FontSize="11.5" />
+                                </StackPanel>
+                                <TextBlock Text="Browser Extension Pairing Token (127.0.0.1:10809)" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            </DockPanel>
+                            <TextBox Style="{StaticResource DarkInput}" Text="{Binding BridgeTokenText, Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas" FontSize="11.5" />
+                        </StackPanel>
+                    </Border>
+
                     <!-- Self-Hosted Server Generator -->
                     <Border Style="{StaticResource Card}" Margin="0,0,0,14">
                         <StackPanel>
-                            <TextBlock Text="Self-Hosted Server Generator" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,10" />
+                            <DockPanel Margin="0,0,0,10">
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <Button Style="{StaticResource SecondaryBtn}" Content="Copy JSON" Command="{Binding CopyServerJsonCommand}" Padding="9,4" FontSize="11" Margin="0,0,6,0" />
+                                    <Button Style="{StaticResource SecondaryBtn}" Content="Copy Cmds" Command="{Binding CopyDeployCmdsCommand}" Padding="9,4" FontSize="11" Margin="0,0,6,0" />
+                                    <Button Style="{StaticResource SecondaryBtn}" Content="Save server.json" Command="{Binding SaveServerBundleCommand}" Padding="9,4" FontSize="11" />
+                                </StackPanel>
+                                <TextBlock Text="Self-Hosted Server Generator" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            </DockPanel>
                             <UniformGrid Columns="5" Margin="0,0,0,10">
                                 <StackPanel Margin="0,0,6,0">
                                     <TextBlock Text="VPS IP" FontSize="11" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,3" />
@@ -612,82 +823,28 @@
                             </UniformGrid>
                             <UniformGrid Columns="2">
                                 <TextBox Style="{StaticResource DarkInput}" Text="{Binding GeneratedServerJson}" IsReadOnly="True"
-                                         AcceptsReturn="True" Height="96" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" Margin="0,0,6,0" />
+                                         AcceptsReturn="True" Height="92" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" Margin="0,0,6,0" />
                                 <TextBox Style="{StaticResource DarkInput}" Text="{Binding GeneratedDeployCmds}" IsReadOnly="True"
-                                         AcceptsReturn="True" Height="96" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" Margin="6,0,0,0" />
+                                         AcceptsReturn="True" Height="92" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" Margin="6,0,0,0" />
                             </UniformGrid>
                         </StackPanel>
                     </Border>
 
-                    <!-- Smart App Block & Threat Shield -->
-                    <Border Style="{StaticResource Card}" Margin="0,0,0,14">
-                        <StackPanel>
-                            <Grid Margin="0,0,0,12">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="14" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-
-                                <!-- Per-App Kernel WFP Guard -->
-                                <StackPanel Grid.Column="0">
-                                    <DockPanel Margin="0,0,0,6">
-                                        <TextBlock DockPanel.Dock="Right" Text="{Binding AppGuardSummary}" FontSize="11" Foreground="{StaticResource AccentCyan}" VerticalAlignment="Center" />
-                                        <TextBlock Text="Per-App WFP Guard" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                    </DockPanel>
-                                    <UniformGrid Columns="3" Margin="0,0,0,8">
-                                        <Button Style="{StaticResource SecondaryBtn}" Content="+ Block .exe" Command="{Binding AddBlockedAppCommand}" Margin="0,0,4,0" Padding="8,5" FontSize="11.5" />
-                                        <Button Style="{StaticResource SecondaryBtn}" Content="+ VPN-Only" Command="{Binding AddVpnOnlyAppCommand}" Margin="2,0" Padding="8,5" FontSize="11.5" />
-                                        <Button Style="{StaticResource SecondaryBtn}" Content="Clear" Command="{Binding ClearAppGuardCommand}" Margin="4,0,0,0" Padding="8,5" FontSize="11.5" />
-                                    </UniformGrid>
-                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding AppGuardRulesText, Mode=OneWay}" IsReadOnly="True"
-                                             AcceptsReturn="True" Height="74" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" />
-                                </StackPanel>
-
-                                <!-- Malware / Tracker / Telemetry Shield -->
-                                <StackPanel Grid.Column="2">
-                                    <DockPanel Margin="0,0,0,6">
-                                        <TextBlock DockPanel.Dock="Right" Text="{Binding ShieldSummary}" FontSize="11" Foreground="{StaticResource AccentEmerald}" VerticalAlignment="Center" />
-                                        <TextBlock Text="Threat &amp; Ad Shield" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                    </DockPanel>
-                                    <Grid Margin="0,0,0,8">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBox Grid.Column="0" Style="{StaticResource DarkInput}"
-                                                 Text="{Binding CustomBlockedDomainsText, UpdateSourceTrigger=PropertyChanged}"
-                                                 Tag="Custom block domains (e.g. ads.example.com)" Margin="0,0,6,0" />
-                                        <Button Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Apply" Command="{Binding ApplyShieldDomainsCommand}" Padding="10,5" FontSize="11.5" />
-                                    </Grid>
-                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding ShieldRecentText, Mode=OneWay}" IsReadOnly="True"
-                                             AcceptsReturn="True" Height="74" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" />
-                                </StackPanel>
-                            </Grid>
-
-                            <Border BorderBrush="#1F2838" BorderThickness="0,1,0,0" Padding="0,10,0,0">
-                                <StackPanel>
-                                    <DockPanel Margin="0,0,0,6">
-                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                            <Button Style="{StaticResource SecondaryBtn}" Content="Clear MOTW" Command="{Binding UnblockMotwCommand}" Padding="10,4" FontSize="11" Margin="0,0,6,0"
-                                                    ToolTip="Remove Zone.Identifier Mark-of-the-Web flag from downloaded local binaries" />
-                                            <Button Style="{StaticResource SecondaryBtn}" Content="Audit Signatures" Command="{Binding AuditSmartAppCommand}" Padding="10,4" FontSize="11" />
-                                        </StackPanel>
-                                        <TextBlock Text="Windows Smart App Control &amp; Binary Integrity" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                    </DockPanel>
-                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding SmartAppAuditText, Mode=OneWay}" IsReadOnly="True"
-                                             AcceptsReturn="True" Height="92" FontFamily="Consolas" FontSize="11" VerticalScrollBarVisibility="Auto" />
-                                </StackPanel>
-                            </Border>
-                        </StackPanel>
-                    </Border>
-
-                    <!-- Logs -->
+                    <!-- Filterable / Exportable Logs -->
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
-                            <TextBlock Text="Engine Activity Log" FontSize="13" FontWeight="SemiBold" Margin="0,0,0,8" />
-                            <ListBox ItemsSource="{Binding Logs}" Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1"
-                                     Height="135" FontFamily="Consolas" FontSize="11.5" Foreground="#CBD5E1" />
+                            <DockPanel Margin="0,0,0,8">
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <ComboBox ItemsSource="{Binding LogFilterLevels}" SelectedItem="{Binding LogFilterLevel}" Width="78" Margin="0,0,6,0" FontSize="11" Padding="6,3" />
+                                    <TextBox Style="{StaticResource DarkInput}" Text="{Binding LogSearchText, UpdateSourceTrigger=PropertyChanged}" Tag="Filter..." Width="120" Margin="0,0,6,0" Padding="7,3" FontSize="11" />
+                                    <Button Style="{StaticResource SecondaryBtn}" Content="Copy" Command="{Binding CopyLogsCommand}" Padding="9,3" FontSize="11" Margin="0,0,6,0" />
+                                    <Button Style="{StaticResource SecondaryBtn}" Content="Export" Command="{Binding ExportLogsCommand}" Padding="9,3" FontSize="11" Margin="0,0,6,0" />
+                                    <Button Style="{StaticResource DangerBtn}" Content="Clear" Command="{Binding ClearLogsCommand}" Padding="9,3" FontSize="11" />
+                                </StackPanel>
+                                <TextBlock Text="Engine Activity Log" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            </DockPanel>
+                            <ListBox ItemsSource="{Binding FilteredLogs}" Background="#111620" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1"
+                                     Height="150" FontFamily="Consolas" FontSize="11" Foreground="#CBD5E1" />
                         </StackPanel>
                     </Border>
                 </StackPanel>

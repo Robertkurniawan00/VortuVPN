@@ -76,6 +76,11 @@ RestartSec=2
 LimitNOFILE=1048576
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=${CONFIG_DIR}
+ProtectHome=true
 
 [Install]
 WantedBy=multi-user.target

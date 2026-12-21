@@ -13,6 +13,7 @@ const DEFAULT_STATE = {
   activeExtProxy: null,
   extBusy: false,
   extStatusText: "",
+  bridgeToken: "",
   webrtcShield: true,
   trackerShield: true,
   bypassLan: true,
@@ -77,8 +78,30 @@ let extConnectSeq = 0;
 const deadProxyCache = new Map(); // "ip:port" -> expiresAtMs
 let cachedDesktopServers = [];
 
-function markProxyDead(host, port) {
-  deadProxyCache.set(`${host}:${port}`, Date.now() + 10 * 60 * 1000);
+async function markProxyDead(host, port) {
+  const key = `${host}:${port}`;
+  deadProxyCache.set(key, Date.now() + 10 * 60 * 1000);
+  if (chrome.storage && chrome.storage.session) {
+    try {
+      const stored = await chrome.storage.session.get({ deadProxies: {} });
+      stored.deadProxies[key] = Date.now() + 10 * 60 * 1000;
+      await chrome.storage.session.set({ deadProxies: stored.deadProxies });
+    } catch { }
+  }
+}
+
+async function hydrateSessionCaches() {
+  if (!chrome.storage || !chrome.storage.session) return;
+  try {
+    const s = await chrome.storage.session.get({ deadProxies: {}, cachedDesktopServers: [] });
+    const now = Date.now();
+    for (const [k, exp] of Object.entries(s.deadProxies || {})) {
+      if (exp > now) deadProxyCache.set(k, exp);
+    }
+    if (Array.isArray(s.cachedDesktopServers) && s.cachedDesktopServers.length > 0 && cachedDesktopServers.length === 0) {
+      cachedDesktopServers = s.cachedDesktopServers;
+    }
+  } catch { }
 }
 
 function isProxyRecentlyDead(host, port) {
@@ -136,32 +159,41 @@ async function fetchCoreServers(refresh = false) {
   const r = await fetchJsonWithTimeout(url, {}, timeout);
   if (r.ok && r.data && Array.isArray(r.data.servers)) {
     cachedDesktopServers = r.data.servers;
+    if (chrome.storage && chrome.storage.session) {
+      try { await chrome.storage.session.set({ cachedDesktopServers }); } catch { }
+    }
     return r.data;
   }
   return null;
 }
 
 async function connectCoreServer(serverId) {
+  const state = await getState();
+  const headers = {
+    "Content-Type": "application/json",
+    "X-VortuVPN-Extension": "1"
+  };
+  if (state.bridgeToken) headers["X-VortuVPN-Token"] = state.bridgeToken;
   return await fetchJsonWithTimeout(
     `${BRIDGE_URL}/api/connect`,
     {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-VortuVPN-Extension": "1"
-      },
+      headers,
       body: JSON.stringify({ server_id: serverId })
     },
-    32000
+    35000
   );
 }
 
 async function disconnectCoreServer() {
+  const state = await getState();
+  const headers = { "X-VortuVPN-Extension": "1" };
+  if (state.bridgeToken) headers["X-VortuVPN-Token"] = state.bridgeToken;
   return await fetchJsonWithTimeout(
     `${BRIDGE_URL}/api/disconnect`,
     {
       method: "POST",
-      headers: { "X-VortuVPN-Extension": "1" }
+      headers
     },
     5000
   );
@@ -310,22 +342,33 @@ async function applyProxySettings(state, coreStatus) {
     return false;
   }
 
-  chrome.action.setBadgeText({ text: "ON" });
-  chrome.action.setBadgeBackgroundColor({ color: "#10b981" });
-  chrome.action.setTitle({ title: `VortuVPN Active (${server.name})` });
+  // Clearly distinguish Shield-Proxy-Only (real IP exposed) from active Desktop L3 VPN tunnel.
+  const isShieldOnly = state.mode === "desktop" && coreStatus && coreStatus.state !== "Connected";
+  if (isShieldOnly) {
+    chrome.action.setBadgeText({ text: "SHD" });
+    chrome.action.setBadgeBackgroundColor({ color: "#F59E0B" });
+    chrome.action.setTitle({ title: "VortuVPN Local Shield Only (Desktop L3 VPN Disconnected)" });
+  } else {
+    chrome.action.setBadgeText({ text: "ON" });
+    chrome.action.setBadgeBackgroundColor({ color: "#10b981" });
+    chrome.action.setTitle({ title: `VortuVPN Active (${server.name})` });
+  }
   return true;
 }
 
 async function syncShieldToCore(enabled) {
+  const state = await getState();
+  const headers = {
+    "Content-Type": "application/json",
+    "X-VortuVPN-Extension": "1"
+  };
+  if (state.bridgeToken) headers["X-VortuVPN-Token"] = state.bridgeToken;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 1500);
   try {
     await fetch(`${BRIDGE_URL}/api/shield`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-VortuVPN-Extension": "1"
-      },
+      headers,
       body: JSON.stringify({ enabled: !!enabled }),
       signal: controller.signal
     });
@@ -697,7 +740,15 @@ async function connectExtensionOnlyCountry(countryCode, excludeCurrent = false) 
 chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   (async () => {
     try {
+      await hydrateSessionCaches();
       const state = await getState();
+
+      if (request.type === "SET_BRIDGE_TOKEN") {
+        const token = String(request.token || "").trim();
+        await saveState({ bridgeToken: token });
+        sendResponse({ success: true, bridgeToken: token });
+        return;
+      }
 
       if (request.type === "GET_STATE") {
         const coreStatus = await syncAllWithCore(state);

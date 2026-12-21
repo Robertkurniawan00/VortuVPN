@@ -38,11 +38,17 @@ func configureServerNetwork(ifaceName string, cfg ServerConfig) (func(), error) 
 	if err := ensureIptablesRule("filter", "FORWARD", "-o", ifaceName, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"); err != nil {
 		return nil, err
 	}
+	if err := ensureIptablesRule("filter", "INPUT", "-p", "udp", "--dport", fmt.Sprintf("%d", cfg.ListenPort), "-j", "ACCEPT"); err != nil {
+		return nil, err
+	}
+	_ = ensureIptablesRule("mangle", "FORWARD", "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu")
 
 	cleanup := func() {
 		_ = exec.Command("iptables", "-t", "nat", "-D", "POSTROUTING", "-s", subnet, "-o", cfg.WAN, "-j", "MASQUERADE").Run()
 		_ = exec.Command("iptables", "-D", "FORWARD", "-i", ifaceName, "-j", "ACCEPT").Run()
 		_ = exec.Command("iptables", "-D", "FORWARD", "-o", ifaceName, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT").Run()
+		_ = exec.Command("iptables", "-D", "INPUT", "-p", "udp", "--dport", fmt.Sprintf("%d", cfg.ListenPort), "-j", "ACCEPT").Run()
+		_ = exec.Command("iptables", "-t", "mangle", "-D", "FORWARD", "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu").Run()
 	}
 	return cleanup, nil
 }

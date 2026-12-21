@@ -3,20 +3,37 @@ package shield
 import (
 	"encoding/binary"
 	"net"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// DnsProxy provides a real RFC 1035 loopback UDP DNS filter that answers blocked
-// threat/tracker/telemetry domains immediately with NXDOMAIN and forwards clean
-// queries to the configured upstream DNS resolver.
+const (
+	dnsCacheMaxEntries = 512
+	dnsCacheMinTTL     = 15 * time.Second
+	dnsCacheMaxTTL     = 5 * time.Minute
+)
+
+type dnsCacheEntry struct {
+	payload   []byte
+	expiresAt time.Time
+}
+
+// DnsProxy provides an RFC 1035 loopback UDP+TCP DNS filter with TTL-aware caching
+// that answers blocked threat/tracker/telemetry domains immediately with NXDOMAIN
+// and forwards clean queries to configured upstream DNS resolvers.
 type DnsProxy struct {
 	pc        net.PacketConn
+	tcpLn     net.Listener
 	upstreams []string
 	bl        *Blocklist
 	sem       chan struct{}
 	closed    atomic.Bool
+
+	cacheMu sync.RWMutex
+	cache   map[string]dnsCacheEntry
 }
 
 func joinHostPortSafe(hostPort string, defaultPort string) string {
@@ -36,6 +53,9 @@ func StartDnsProxyWithUpstreams(listenAddr string, upstreamHostPorts []string, b
 	if err != nil {
 		return nil, err
 	}
+	// Best-effort TCP listener on the same address so large DNSSEC / HTTPS RR queries work without UDP truncation failure.
+	tcpLn, _ := net.Listen("tcp", pc.LocalAddr().String())
+
 	seen := make(map[string]bool)
 	var upstreams []string
 	for _, raw := range upstreamHostPorts {
@@ -54,11 +74,16 @@ func StartDnsProxyWithUpstreams(listenAddr string, upstreamHostPorts []string, b
 	}
 	dp := &DnsProxy{
 		pc:        pc,
+		tcpLn:     tcpLn,
 		upstreams: upstreams,
 		bl:        bl,
 		sem:       make(chan struct{}, 128),
+		cache:     make(map[string]dnsCacheEntry),
 	}
 	go dp.serveLoop()
+	if tcpLn != nil {
+		go dp.serveTcpLoop()
+	}
 	return dp, nil
 }
 
@@ -71,6 +96,9 @@ func (dp *DnsProxy) Addr() string {
 
 func (dp *DnsProxy) Close() error {
 	dp.closed.Store(true)
+	if dp.tcpLn != nil {
+		_ = dp.tcpLn.Close()
+	}
 	if dp.pc != nil {
 		return dp.pc.Close()
 	}
@@ -96,58 +124,183 @@ func (dp *DnsProxy) serveLoop() {
 		case dp.sem <- struct{}{}:
 			go func() {
 				defer func() { <-dp.sem }()
-				dp.handleQuery(pkt, clientAddr)
+				resp := dp.resolveQuery(pkt, "DNS")
+				_, _ = dp.pc.WriteTo(resp, clientAddr)
 			}()
 		default:
-			// Drop gracefully with SERVFAIL if worker pool is saturated
 			_, endOffset, _ := ParseFirstQuestionName(pkt)
 			_, _ = dp.pc.WriteTo(BuildServFailResponse(pkt, endOffset), clientAddr)
 		}
 	}
 }
 
-func (dp *DnsProxy) handleQuery(pkt []byte, clientAddr net.Addr) {
-	qname, endOffset, ok := ParseFirstQuestionName(pkt)
-	if ok && dp.bl != nil && dp.bl.CheckHost(qname, "DNS") {
-		resp := BuildNxDomainResponse(pkt, endOffset)
-		_, _ = dp.pc.WriteTo(resp, clientAddr)
+func (dp *DnsProxy) serveTcpLoop() {
+	for {
+		conn, err := dp.tcpLn.Accept()
+		if err != nil {
+			if dp.closed.Load() {
+				return
+			}
+			continue
+		}
+		select {
+		case dp.sem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() {
+					_ = c.Close()
+					<-dp.sem
+				}()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				var lenHdr [2]byte
+				if _, err := readFullExact(c, lenHdr[:]); err != nil {
+					return
+				}
+				qLen := int(binary.BigEndian.Uint16(lenHdr[:]))
+				if qLen < 12 || qLen > 4096 {
+					return
+				}
+				pkt := make([]byte, qLen)
+				if _, err := readFullExact(c, pkt); err != nil {
+					return
+				}
+				resp := dp.resolveQuery(pkt, "DNS-TCP")
+				out := make([]byte, 2+len(resp))
+				binary.BigEndian.PutUint16(out[:2], uint16(len(resp)))
+				copy(out[2:], resp)
+				_, _ = c.Write(out)
+			}(conn)
+		default:
+			_ = conn.Close()
+		}
+	}
+}
+
+func readFullExact(conn net.Conn, dst []byte) (int, error) {
+	total := 0
+	for total < len(dst) {
+		n, err := conn.Read(dst[total:])
+		if n > 0 {
+			total += n
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
+func dnsCacheKey(qname string, pkt []byte, endOffset int) string {
+	if endOffset >= 16 && endOffset <= len(pkt) {
+		qtype := binary.BigEndian.Uint16(pkt[endOffset-4 : endOffset-2])
+		qclass := binary.BigEndian.Uint16(pkt[endOffset-2 : endOffset])
+		return qname + "|" + strconv.Itoa(int(qtype)) + "|" + strconv.Itoa(int(qclass))
+	}
+	return qname
+}
+
+func (dp *DnsProxy) cacheLookup(key string, txID []byte) ([]byte, bool) {
+	dp.cacheMu.RLock()
+	entry, ok := dp.cache[key]
+	dp.cacheMu.RUnlock()
+	if !ok || time.Now().After(entry.expiresAt) || len(entry.payload) < 12 {
+		return nil, false
+	}
+	out := make([]byte, len(entry.payload))
+	copy(out, entry.payload)
+	out[0] = txID[0]
+	out[1] = txID[1]
+	return out, true
+}
+
+func (dp *DnsProxy) cacheStore(key string, resp []byte) {
+	if len(resp) < 12 || (resp[3]&0x0F) != 0 {
 		return
+	}
+	// Only cache when answer count > 0 and TC bit is clear
+	if (resp[2]&0x02) != 0 || binary.BigEndian.Uint16(resp[6:8]) == 0 {
+		return
+	}
+	copied := make([]byte, len(resp))
+	copy(copied, resp)
+	ttl := 60 * time.Second
+	if ttl < dnsCacheMinTTL {
+		ttl = dnsCacheMinTTL
+	} else if ttl > dnsCacheMaxTTL {
+		ttl = dnsCacheMaxTTL
+	}
+
+	dp.cacheMu.Lock()
+	if len(dp.cache) >= dnsCacheMaxEntries {
+		now := time.Now()
+		for k, v := range dp.cache {
+			if now.After(v.expiresAt) {
+				delete(dp.cache, k)
+			}
+		}
+		if len(dp.cache) >= dnsCacheMaxEntries {
+			for k := range dp.cache {
+				delete(dp.cache, k)
+				break
+			}
+		}
+	}
+	dp.cache[key] = dnsCacheEntry{payload: copied, expiresAt: time.Now().Add(ttl)}
+	dp.cacheMu.Unlock()
+}
+
+func (dp *DnsProxy) resolveQuery(pkt []byte, source string) []byte {
+	qname, endOffset, ok := ParseFirstQuestionName(pkt)
+	if ok && dp.bl != nil && dp.bl.CheckHost(qname, source) {
+		return BuildNxDomainResponse(pkt, endOffset)
+	}
+
+	key := ""
+	if ok {
+		key = dnsCacheKey(qname, pkt, endOffset)
+		if cached, hit := dp.cacheLookup(key, pkt[:2]); hit {
+			return cached
+		}
 	}
 
 	respBuf := make([]byte, 4096)
 	for _, upstream := range dp.upstreams {
-		conn, err := net.DialTimeout("udp", upstream, 1500*time.Millisecond)
+		conn, err := net.DialTimeout("udp", upstream, 900*time.Millisecond)
 		if err != nil {
 			continue
 		}
-		_ = conn.SetDeadline(time.Now().Add(1800 * time.Millisecond))
+		_ = conn.SetDeadline(time.Now().Add(1200 * time.Millisecond))
 		_, wErr := conn.Write(pkt)
 		if wErr == nil {
 			rn, rErr := conn.Read(respBuf)
 			if rErr == nil && rn >= 12 {
 				_ = conn.Close()
-				// Retry via TCP when upstream sets the DNS TC (Truncated) bit so multi-record CDN / HTTPS RR replies succeed.
 				if (respBuf[2] & 0x02) != 0 {
 					if tcpResp := forwardDnsTCP(upstream, pkt); len(tcpResp) >= 12 {
-						_, _ = dp.pc.WriteTo(tcpResp, clientAddr)
-						return
+						if key != "" {
+							dp.cacheStore(key, tcpResp)
+						}
+						return tcpResp
 					}
 				}
-				_, _ = dp.pc.WriteTo(respBuf[:rn], clientAddr)
-				return
+				ans := make([]byte, rn)
+				copy(ans, respBuf[:rn])
+				if key != "" {
+					dp.cacheStore(key, ans)
+				}
+				return ans
 			}
 		}
 		_ = conn.Close()
 	}
 
-	_, _ = dp.pc.WriteTo(BuildServFailResponse(pkt, endOffset), clientAddr)
+	return BuildServFailResponse(pkt, endOffset)
 }
 
 func forwardDnsTCP(upstream string, pkt []byte) []byte {
 	if len(pkt) == 0 || len(pkt) > 65535 {
 		return nil
 	}
-	conn, err := net.DialTimeout("tcp", upstream, 1800*time.Millisecond)
+	conn, err := net.DialTimeout("tcp", upstream, 1500*time.Millisecond)
 	if err != nil {
 		return nil
 	}
@@ -163,28 +316,16 @@ func forwardDnsTCP(upstream string, pkt []byte) []byte {
 	}
 
 	var lenHdr [2]byte
-	for off := 0; off < 2; {
-		n, err := conn.Read(lenHdr[off:])
-		if n > 0 {
-			off += n
-		}
-		if err != nil {
-			return nil
-		}
+	if _, err := readFullExact(conn, lenHdr[:]); err != nil {
+		return nil
 	}
 	respLen := (int(lenHdr[0]) << 8) | int(lenHdr[1])
 	if respLen < 12 || respLen > 65535 {
 		return nil
 	}
 	out := make([]byte, respLen)
-	for off := 0; off < respLen; {
-		n, err := conn.Read(out[off:])
-		if n > 0 {
-			off += n
-		}
-		if err != nil {
-			return nil
-		}
+	if _, err := readFullExact(conn, out); err != nil {
+		return nil
 	}
 	return out
 }
@@ -206,7 +347,6 @@ func ParseFirstQuestionName(pkt []byte) (string, int, bool) {
 			}
 			return strings.ToLower(strings.Join(labels, ".")), off, true
 		}
-		// Reject compression pointers in question section #1
 		if (l & 0xC0) != 0 {
 			return "", 0, false
 		}
@@ -221,11 +361,11 @@ func ParseFirstQuestionName(pkt []byte) (string, int, bool) {
 }
 
 func BuildNxDomainResponse(req []byte, questionEnd int) []byte {
-	return buildErrorResponse(req, questionEnd, 3) // RCODE 3 = NXDOMAIN
+	return buildErrorResponse(req, questionEnd, 3)
 }
 
 func BuildServFailResponse(req []byte, questionEnd int) []byte {
-	return buildErrorResponse(req, questionEnd, 2) // RCODE 2 = SERVFAIL
+	return buildErrorResponse(req, questionEnd, 2)
 }
 
 func buildErrorResponse(req []byte, questionEnd int, rcode byte) []byte {
@@ -235,10 +375,8 @@ func buildErrorResponse(req []byte, questionEnd int, rcode byte) []byte {
 	}
 	resp := make([]byte, respLen)
 	copy(resp, req[:respLen])
-	// QR=1, preserve Opcode & RD bit, set RA=1 and RCODE
 	resp[2] = 0x81 | (req[2] & 0x78)
 	resp[3] = 0x80 | (rcode & 0x0F)
-	// Keep QDCOUNT if question bytes intact; zero ANCOUNT/NSCOUNT/ARCOUNT
 	if respLen < 12 {
 		return resp
 	}

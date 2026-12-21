@@ -19,6 +19,7 @@ var (
 	loadOnce     sync.Once
 	dll          *windows.LazyDLL
 	procEn       *windows.LazyProc
+	procEnEx     *windows.LazyProc
 	procDis      *windows.LazyProc
 	procAct      *windows.LazyProc
 	procAgApply  *windows.LazyProc
@@ -45,6 +46,7 @@ func initDLL() {
 			return
 		}
 		procEn = dll.NewProc("vv_wfp_enable_killswitch")
+		procEnEx = dll.NewProc("vv_wfp_enable_killswitch_ex")
 		procDis = dll.NewProc("vv_wfp_disable_killswitch")
 		procAct = dll.NewProc("vv_wfp_is_active")
 		procAgApply = dll.NewProc("vv_wfp_apply_app_guard")
@@ -55,24 +57,64 @@ func initDLL() {
 
 // EnableKillSwitch arms the native C Windows Filtering Platform kernel kill-switch.
 func EnableKillSwitch(endpointIPv4 string, endpointPort uint16, tunLUID uint64, allowLan bool) error {
+	return EnableKillSwitchEx(endpointIPv4, endpointPort, 0, tunLUID, allowLan, true)
+}
+
+// EnableKillSwitchEx arms WFP kill-switch with protocol-specific endpoint permit (6=TCP, 17=UDP, 0=both),
+// IPv4 or IPv6 endpoint support, and configurable IPv6 leak blocking.
+func EnableKillSwitchEx(endpointIP string, endpointPort uint16, endpointProto uint8, tunLUID uint64, allowLan bool, blockIpv6 bool) error {
 	initDLL()
 	if loadErr != nil {
 		return loadErr
 	}
 
-	ip := net.ParseIP(endpointIPv4).To4()
-	if ip == nil {
-		return fmt.Errorf("invalid IPv4 endpoint %q for WFP kill-switch", endpointIPv4)
+	parsed := net.ParseIP(strings.TrimSpace(endpointIP))
+	if parsed == nil {
+		return fmt.Errorf("invalid IP endpoint %q for WFP kill-switch", endpointIP)
 	}
-	ipHostOrder := binary.BigEndian.Uint32(ip)
+
+	var ip4HostOrder uint32
+	var ip6Ptr uintptr
+	var ip6Buf [16]byte
+	if v4 := parsed.To4(); v4 != nil {
+		ip4HostOrder = binary.BigEndian.Uint32(v4)
+	} else if v6 := parsed.To16(); v6 != nil {
+		copy(ip6Buf[:], v6)
+		ip6Ptr = uintptr(unsafe.Pointer(&ip6Buf[0]))
+	} else {
+		return fmt.Errorf("unsupported IP endpoint %q for WFP kill-switch", endpointIP)
+	}
 
 	allowLanInt := uintptr(0)
 	if allowLan {
 		allowLanInt = 1
 	}
+	blockV6Int := uintptr(0)
+	if blockIpv6 {
+		blockV6Int = 1
+	}
 
+	if procEnEx != nil {
+		r1, _, callErr := procEnEx.Call(
+			uintptr(ip4HostOrder),
+			ip6Ptr,
+			uintptr(endpointPort),
+			uintptr(endpointProto),
+			uintptr(tunLUID),
+			allowLanInt,
+			blockV6Int,
+		)
+		if r1 != 0 {
+			return fmt.Errorf("vv_wfp_enable_killswitch_ex failed with Win32 error 0x%x (%v)", r1, callErr)
+		}
+		return nil
+	}
+
+	if ip4HostOrder == 0 {
+		return fmt.Errorf("legacy WFP DLL does not support IPv6 endpoints")
+	}
 	r1, _, callErr := procEn.Call(
-		uintptr(ipHostOrder),
+		uintptr(ip4HostOrder),
 		uintptr(endpointPort),
 		uintptr(tunLUID),
 		allowLanInt,

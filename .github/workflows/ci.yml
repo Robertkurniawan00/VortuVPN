@@ -1,0 +1,73 @@
+name: VortuVPN CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  go-engine:
+    name: Go Engine & Server (Tests + Win/Linux Build)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: engine/go.sum
+      - name: Run Go unit tests
+        working-directory: engine
+        run: go test -v ./...
+      - name: Build Windows binaries
+        working-directory: engine
+        shell: pwsh
+        run: |
+          $env:GOOS = "windows"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "0"
+          go build -ldflags="-s -w" -o $env:TEMP/vortuvpn-core.exe ./cmd/vortuvpn-core
+          go build -ldflags="-s -w" -o $env:TEMP/vortuvpn-server.exe ./cmd/vortuvpn-server
+      - name: Build Linux server binary
+        working-directory: engine
+        shell: pwsh
+        run: |
+          $env:GOOS = "linux"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "0"
+          go build -ldflags="-s -w" -o $env:TEMP/vortuvpn-server ./cmd/vortuvpn-server
+
+  native-wfp:
+    name: Native C WFP Kill-Switch (Zig)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: "0.13.0"
+      - name: Compile VortuVPN.Wfp.dll (-Wall -Wextra)
+        run: zig cc -target x86_64-windows-gnu -shared -O2 -Wall -Wextra native/VortuVPN.Wfp/wfp_killswitch.c -lfwpuclnt -o VortuVPN.Wfp.dll
+
+  dotnet-app:
+    name: .NET 8 WPF App & Core Tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build Solution (Release)
+        run: dotnet build src/VortuVPN.sln -c Release
+      - name: Run C# Core Tests
+        run: dotnet run --project src/VortuVPN.Core.Tests/VortuVPN.Core.Tests.csproj -c Release
+
+  extension-lint:
+    name: Chrome Extension Syntax & Manifest Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Validate JS & JSON
+        run: |
+          node --check extension/background.js
+          node --check extension/popup/popup.js
+          node -e "JSON.parse(require('fs').readFileSync('extension/manifest.json','utf8')); console.log('manifest.json OK');"
+          node -e "JSON.parse(require('fs').readFileSync('extension/rules/trackers.json','utf8')); console.log('trackers.json OK');"

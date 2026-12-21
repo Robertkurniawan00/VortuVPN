@@ -17,7 +17,7 @@ public sealed record DiscoveryResult(
 /// </summary>
 public static partial class InternetConfigDiscoveryService
 {
-    private static readonly HttpClient Http = new()
+    private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false })
     {
         Timeout = TimeSpan.FromSeconds(15)
     };
@@ -290,8 +290,9 @@ public static partial class InternetConfigDiscoveryService
                         continue;
                     }
 
+                    string escapedBranch = string.Join("/", branch.Split('/').Select(Uri.EscapeDataString));
                     string escapedPath = string.Join("/", path.Split('/').Select(Uri.EscapeDataString));
-                    string rawUrl = $"https://raw.githubusercontent.com/{fullName}/{Uri.EscapeDataString(branch)}/{escapedPath}";
+                    string rawUrl = $"https://raw.githubusercontent.com/{fullName}/{escapedBranch}/{escapedPath}";
                     string label = Path.GetFileNameWithoutExtension(path);
                     rawCandidateUrls.Add((rawUrl, label));
                     if (rawCandidateUrls.Count >= maxFiles) break;
@@ -343,19 +344,83 @@ public static partial class InternetConfigDiscoveryService
         return trimmedQuery;
     }
 
+    private static bool IsPrivateOrLoopback(System.Net.IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (System.Net.IPAddress.IsLoopback(ip) || System.Net.IPAddress.Any.Equals(ip) || System.Net.IPAddress.IPv6Any.Equals(ip))
+            return true;
+
+        byte[] b = ip.GetAddressBytes();
+        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            return b[0] == 0 || b[0] == 10 || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) ||
+                   (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+                   (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254);
+        }
+        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+        {
+            return (b[0] & 0xFE) == 0xFC || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal;
+        }
+        return false;
+    }
+
+    private static async Task<bool> IsSafePublicResolvedUrlAsync(string rawUrl, CancellationToken ct)
+    {
+        if (!IsPublicRemoteHttpUrl(rawUrl)) return false;
+        var uri = new Uri(rawUrl);
+        string host = uri.DnsSafeHost.Trim('[', ']', ' ');
+        if (System.Net.IPAddress.TryParse(host, out var literal)) return !IsPrivateOrLoopback(literal);
+        try
+        {
+            var addrs = await System.Net.Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
+            return addrs.Length > 0 && addrs.All(a => !IsPrivateOrLoopback(a));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static async Task<string> HttpGetStringAsync(string url, CancellationToken ct)
     {
-        using var req = new HttpRequestMessage(HttpMethod.Get, url);
-        req.Headers.UserAgent.ParseAdd("VortuVPN/1.1");
-        req.Headers.Accept.ParseAdd("application/vnd.github+json, text/plain, */*");
-        using var resp = await Http.SendAsync(req, ct).ConfigureAwait(false);
-        resp.EnsureSuccessStatusCode();
-        string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        if (body.Length > 4_000_000)
+        const int maxBytes = 4_000_000;
+        string currentUrl = url;
+        for (int hops = 0; hops < 5; hops++)
         {
-            throw new InvalidDataException("Downloaded content exceeds 4 MB limit.");
+            if (!await IsSafePublicResolvedUrlAsync(currentUrl, ct).ConfigureAwait(false))
+            {
+                throw new InvalidOperationException($"Blocked unsafe or non-public URL target: {currentUrl}");
+            }
+            using var req = new HttpRequestMessage(HttpMethod.Get, currentUrl);
+            req.Headers.UserAgent.ParseAdd("VortuVPN/1.2");
+            req.Headers.Accept.ParseAdd("application/vnd.github+json, text/plain, */*");
+            using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if ((int)resp.StatusCode is 301 or 302 or 303 or 307 or 308 && resp.Headers.Location is { } loc)
+            {
+                currentUrl = loc.IsAbsoluteUri ? loc.ToString() : new Uri(new Uri(currentUrl), loc).ToString();
+                continue;
+            }
+            resp.EnsureSuccessStatusCode();
+            if (resp.Content.Headers.ContentLength is > maxBytes)
+            {
+                throw new InvalidDataException("Downloaded content exceeds 4 MB limit.");
+            }
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            using var ms = new MemoryStream();
+            byte[] buf = new byte[16384];
+            while (true)
+            {
+                int n = await stream.ReadAsync(buf, ct).ConfigureAwait(false);
+                if (n <= 0) break;
+                if (ms.Length + n > maxBytes)
+                {
+                    throw new InvalidDataException("Downloaded content exceeds 4 MB limit.");
+                }
+                ms.Write(buf, 0, n);
+            }
+            return System.Text.Encoding.UTF8.GetString(ms.ToArray());
         }
-        return body;
+        throw new InvalidOperationException("Too many HTTP redirects.");
     }
 
     private static async Task<List<VpnProfile>> SafeCallAsync(Func<Task<List<VpnProfile>>> fn)
