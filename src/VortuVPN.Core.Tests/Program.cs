@@ -260,6 +260,32 @@ int passed = 0;
     passed++;
 }
 
+// 12. v1.3 helpers: SignalQuality thresholds, RunningAppsProvider exclusions, DNS cache telemetry JSON
+{
+    var p = new VpnProfile { Name = "SG-Test" };
+    Assert(p.SignalQuality == "Untested", "Null latency should be Untested");
+    p.LastLatencyMs = 35;
+    Assert(p.SignalQuality == "Excellent" && p.SignalColorHex == "#10B981", "35ms should be Excellent emerald");
+    p.LastLatencyMs = 95;
+    Assert(p.SignalQuality == "Good" && p.SignalColorHex == "#3B9BFF", "95ms should be Good electric blue");
+    p.LastLatencyMs = 190;
+    Assert(p.SignalQuality == "Fair" && p.SignalColorHex == "#F59E0B", "190ms should be Fair amber");
+    p.LastLatencyMs = 320;
+    Assert(p.SignalQuality == "Poor" && p.SignalColorHex == "#F43F5E", "320ms should be Poor rose");
+
+    Assert(RunningAppsProvider.IsExcluded("svchost.exe"), "svchost.exe must be excluded");
+    Assert(RunningAppsProvider.IsExcluded("VortuVPN.exe"), "VortuVPN.exe must be excluded");
+    Assert(!RunningAppsProvider.IsExcluded("discord.exe"), "discord.exe must be selectable");
+
+    var status = System.Text.Json.JsonSerializer.Deserialize<TunnelStatus>(
+        """{"state":"Connected","dns_cache_hits":42,"dns_cache_misses":8,"dns_queries_total":55}""");
+    Assert(status is not null && status.DnsCacheHits == 42 && status.DnsCacheMisses == 8 && status.DnsQueriesTotal == 55,
+        "TunnelStatus DNS cache telemetry JSON deserialization mismatch");
+
+    Console.WriteLine("[PASS] v1.3 SignalQuality, RunningAppsProvider exclusions & DNS cache telemetry");
+    passed++;
+}
+
 Console.WriteLine($"All {passed} C# Core tests passed.");
 
 if (args.Contains("--live", StringComparer.OrdinalIgnoreCase))

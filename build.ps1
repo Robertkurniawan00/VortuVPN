@@ -174,6 +174,11 @@ finally {
     Pop-Location
 }
 
+$ShortcutIconSrc = Join-Path $Root "src\VortuVPN.App\Resources\vortuvpn-shortcut.ico"
+if (Test-Path $ShortcutIconSrc) {
+    Copy-Item $ShortcutIconSrc (Join-Path $StageWin "vortuvpn-shortcut.ico") -Force
+}
+
 Get-ChildItem -Path $StageWin -Include *.pdb,*.lib,*.exp -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
 if ($SignThumbprint -ne "" -or $CertPfxPath -ne "") {

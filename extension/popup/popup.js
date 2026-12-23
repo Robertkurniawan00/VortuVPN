@@ -237,7 +237,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         btnToggleConnect.classList.add("connected");
         statusBadge.textContent = "On";
         statusBadge.className = "status-badge connected";
-        headline.style.color = "#2DD4BF";
+        headline.style.color = "#60A5FA";
 
         if (state.selectedExtCountry === "custom" && state.customProxy) {
           headline.textContent = "Protected · Custom";
@@ -279,21 +279,27 @@ document.addEventListener("DOMContentLoaded", async () => {
           headline.style.color = "#F59E0B";
           subtext.textContent = "Desktop Core offline — try Extension Only";
         } else {
-          btnToggleConnect.classList.add("connected");
-          statusBadge.textContent = "On";
-          statusBadge.className = "status-badge connected";
-          headline.style.color = "#2DD4BF";
-
           if (coreStatus.state === "Connected") {
+            btnToggleConnect.classList.add("connected");
+            statusBadge.textContent = "On";
+            statusBadge.className = "status-badge connected";
+            headline.style.color = "#60A5FA";
             headline.textContent = "Protected · VPN";
             subtext.textContent = coreStatus.profile_name || "VPN Tunnel Active";
           } else if (coreStatus.state === "Connecting") {
             btnToggleConnect.classList.remove("connected");
             btnToggleConnect.classList.add("connecting");
+            statusBadge.textContent = "...";
+            statusBadge.className = "status-badge shield-only";
             headline.textContent = "Connecting VPN...";
             headline.style.color = "#F59E0B";
             subtext.textContent = "Establishing Layer-3 tunnel...";
           } else {
+            btnToggleConnect.classList.remove("connected");
+            btnToggleConnect.classList.add("shield-only");
+            statusBadge.textContent = "SHD";
+            statusBadge.className = "status-badge shield-only";
+            headline.style.color = "#F59E0B";
             headline.textContent = "Shield Proxy On";
             const port = coreStatus.proxy_port || 10808;
             subtext.textContent = `Local proxy :${port} · L3 VPN Off`;
@@ -378,11 +384,11 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
 
     try {
-      const res2 = await fetchWithTimeout("http://ip-api.com/json/?fields=query,countryCode", { cache: "no-store" }, 3000);
+      const res2 = await fetchWithTimeout("https://ipwho.is/?fields=ip,country_code", { cache: "no-store" }, 3000);
       if (res2.ok) {
         const data = await res2.json();
-        if (data && data.query) {
-          applyIp(data.query, data.countryCode || "globe");
+        if (data && data.ip) {
+          applyIp(data.ip, data.country_code || "globe");
           return;
         }
       }

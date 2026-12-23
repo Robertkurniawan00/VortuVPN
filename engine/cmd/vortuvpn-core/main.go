@@ -58,6 +58,7 @@ type Engine struct {
 	blockIpv6Leaks     bool
 	endpointProto      uint8
 	bridgeToken        string
+	bridgeTokenPath    string
 	bypassDomains      []string
 	blockedExes        []string
 	vpnOnlyExes        []string
@@ -84,10 +85,67 @@ type Engine struct {
 	lastTxBps    float64
 }
 
-func NewEngine(isService bool) *Engine {
-	elevated := isService || windows.GetCurrentProcessToken().IsElevated()
+func defaultBridgeTokenPath() string {
+	baseDir := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+	if baseDir == "" {
+		return ""
+	}
+	return filepath.Join(baseDir, "VortuVPN", "bridge.token")
+}
+
+func isValidHexToken(s string) bool {
+	if len(s) != 48 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func generateBridgeToken() string {
 	var tokBytes [24]byte
 	_, _ = rand.Read(tokBytes[:])
+	return hex.EncodeToString(tokBytes[:])
+}
+
+func saveBridgeToken(path, token string) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(token), 0600)
+}
+
+func loadOrCreateBridgeToken(path string) string {
+	if strings.TrimSpace(path) != "" {
+		if b, err := os.ReadFile(path); err == nil {
+			tok := strings.TrimSpace(strings.ToLower(string(b)))
+			if isValidHexToken(tok) {
+				return tok
+			}
+		}
+	}
+	tok := generateBridgeToken()
+	if strings.TrimSpace(path) != "" {
+		if err := saveBridgeToken(path, tok); err != nil {
+			log.Printf("Bridge token persistence warning (%s): %v", path, err)
+		}
+	}
+	return tok
+}
+
+func NewEngine(isService bool) *Engine {
+	return newEngineWithTokenPath(isService, defaultBridgeTokenPath())
+}
+
+func newEngineWithTokenPath(isService bool, tokenPath string) *Engine {
+	elevated := isService || windows.GetCurrentProcessToken().IsElevated()
 	return &Engine{
 		state:            "Disconnected",
 		adapterName:      "VortuVPN0",
@@ -95,7 +153,8 @@ func NewEngine(isService bool) *Engine {
 		isElevated:       elevated,
 		allowLan:         true,
 		blockIpv6Leaks:   true,
-		bridgeToken:      hex.EncodeToString(tokBytes[:]),
+		bridgeToken:      loadOrCreateBridgeToken(tokenPath),
+		bridgeTokenPath:  tokenPath,
 		shield:           shield.NewBlocklist(),
 	}
 }
@@ -107,17 +166,21 @@ func (e *Engine) GetBridgeToken() string {
 }
 
 func (e *Engine) RotateBridgeToken() string {
-	var tokBytes [24]byte
-	_, _ = rand.Read(tokBytes[:])
-	next := hex.EncodeToString(tokBytes[:])
+	next := generateBridgeToken()
 	e.mu.Lock()
 	e.bridgeToken = next
+	path := e.bridgeTokenPath
 	e.mu.Unlock()
+	if strings.TrimSpace(path) != "" {
+		if err := saveBridgeToken(path, next); err != nil {
+			log.Printf("Bridge token save warning on rotation: %v", err)
+		}
+	}
 	return next
 }
 
 func (e *Engine) ValidateBridgeToken(provided string) bool {
-	trimmed := strings.TrimSpace(provided)
+	trimmed := strings.TrimSpace(strings.ToLower(provided))
 	if trimmed == "" {
 		return false
 	}
@@ -130,11 +193,14 @@ func (e *Engine) ValidateBridgeToken(provided string) bool {
 	return subtle.ConstantTimeCompare([]byte(trimmed), []byte(expected)) == 1
 }
 
-func resolveBypassDomainCIDRs(domains []string) []string {
+func resolveBypassDomainCIDRs(ctx context.Context, domains []string) []string {
 	var out []string
 	seen := make(map[string]bool)
 	for _, raw := range domains {
-		d := strings.TrimSpace(strings.TrimPrefix(raw, "*."))
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		d := strings.TrimPrefix(strings.TrimSpace(raw), "*.")
 		if d == "" {
 			continue
 		}
@@ -146,12 +212,18 @@ func resolveBypassDomainCIDRs(domains []string) []string {
 			}
 			continue
 		}
-		ips, err := net.LookupIP(d)
+		parentCtx := ctx
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		dctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
+		addrs, err := net.DefaultResolver.LookupIPAddr(dctx, d)
+		cancel()
 		if err != nil {
 			continue
 		}
-		for _, ip := range ips {
-			if v4 := ip.To4(); v4 != nil {
+		for _, addr := range addrs {
+			if v4 := addr.IP.To4(); v4 != nil {
 				cidr := v4.String() + "/32"
 				if !seen[cidr] {
 					seen[cidr] = true
@@ -389,7 +461,7 @@ func (e *Engine) Connect(cfg ipc.ConnectConfig) (ipc.TunnelStatus, error) {
 
 	allBypass := append([]string(nil), cfg.BypassCIDRs...)
 	if len(cfg.BypassDomains) > 0 {
-		allBypass = append(allBypass, resolveBypassDomainCIDRs(cfg.BypassDomains)...)
+		allBypass = append(allBypass, resolveBypassDomainCIDRs(ctx, cfg.BypassDomains)...)
 	}
 
 	e.mu.Lock()
@@ -502,7 +574,7 @@ func (e *Engine) connectOpenVpn(ctx context.Context, cfg ipc.ConnectConfig) (ipc
 
 	allBypass := append([]string(nil), cfg.BypassCIDRs...)
 	if len(cfg.BypassDomains) > 0 {
-		allBypass = append(allBypass, resolveBypassDomainCIDRs(cfg.BypassDomains)...)
+		allBypass = append(allBypass, resolveBypassDomainCIDRs(ctx, cfg.BypassDomains)...)
 	}
 
 	runner, err := ovpn.StartWithContext(ctx, cfg.OvpnConfig, cfg.OvpnUsername, cfg.OvpnPassword, effectiveDNS, allBypass, func() {
@@ -790,6 +862,10 @@ func (e *Engine) statusLocked() ipc.TunnelStatus {
 	if e.shield != nil {
 		shStats = e.shield.Stats()
 	}
+	var qTotal, cHits, cMisses uint64
+	if e.dnsProxy != nil {
+		qTotal, cHits, cMisses = e.dnsProxy.CacheStats()
+	}
 	st := ipc.TunnelStatus{
 		State:               e.state,
 		Protocol:            e.protocol,
@@ -807,6 +883,9 @@ func (e *Engine) statusLocked() ipc.TunnelStatus {
 		ShieldEnabled:       shStats.Enabled,
 		ShieldBlockedHits:   shStats.BlockedHits,
 		ShieldRuleCount:     shStats.BuiltInRuleCount + shStats.CustomRuleCount,
+		DnsCacheHits:        cHits,
+		DnsCacheMisses:      cMisses,
+		DnsQueriesTotal:     qTotal,
 		ObfsActive:          e.obfsActive,
 		RunningAsService:    e.runningAsService,
 		IsElevated:          e.isElevated,
@@ -884,6 +963,60 @@ func parseEndpointPort(ipPort string, fallback uint16) uint16 {
 		return fallback
 	}
 	return uint16(p)
+}
+
+func (e *Engine) FlushDnsCache() int {
+	e.mu.Lock()
+	dp := e.dnsProxy
+	e.mu.Unlock()
+	if dp == nil {
+		return 0
+	}
+	return dp.FlushCache()
+}
+
+func (e *Engine) ResetShieldStats() shield.Stats {
+	if e.shield == nil {
+		return shield.Stats{}
+	}
+	e.shield.ResetHits()
+	return e.shield.Stats()
+}
+
+func handleNetSelfTest(e *Engine) map[string]any {
+	cf := handleProbe(map[string]any{"host": "1.1.1.1", "port": float64(443)})
+	gg := handleProbe(map[string]any{"host": "8.8.8.8", "port": float64(443)})
+
+	dnsOK := false
+	dnsMs := 0.0
+	dnsErr := ""
+	t0 := time.Now()
+	dctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	addrs, err := net.DefaultResolver.LookupIPAddr(dctx, "cloudflare.com")
+	cancel()
+	if err != nil {
+		dnsErr = err.Error()
+	} else if len(addrs) > 0 {
+		dnsOK = true
+		dnsMs = float64(time.Since(t0).Microseconds()) / 1000.0
+	}
+
+	st := e.Status()
+	return map[string]any{
+		"cloudflare_tcp":  cf,
+		"google_tcp":      gg,
+		"dns_ok":          dnsOK,
+		"dns_ms":          dnsMs,
+		"dns_error":       dnsErr,
+		"dns_cache_hits":  st.DnsCacheHits,
+		"dns_cache_miss":  st.DnsCacheMisses,
+		"dns_queries":     st.DnsQueriesTotal,
+		"wfp_killswitch":  st.WfpKillSwitchActive,
+		"app_guard_count": st.AppGuardFilterCount,
+		"shield_enabled":  st.ShieldEnabled,
+		"state":           st.State,
+		"checked_at_unix": time.Now().Unix(),
+	}
 }
 
 func handleProbe(params map[string]any) ipc.ProbeResult {
@@ -1407,6 +1540,16 @@ func servePipeConn(c net.Conn, engine *Engine, triggerShutdown func()) {
 			} else {
 				writeResp(c, ipc.Response{ID: req.ID, OK: true, Data: shield.Stats{}})
 			}
+
+		case "reset_shield_stats":
+			writeResp(c, ipc.Response{ID: req.ID, OK: true, Data: engine.ResetShieldStats()})
+
+		case "flush_dns_cache":
+			flushed := engine.FlushDnsCache()
+			writeResp(c, ipc.Response{ID: req.ID, OK: true, Data: map[string]any{"flushed": flushed}})
+
+		case "net_self_test":
+			writeResp(c, ipc.Response{ID: req.ID, OK: true, Data: handleNetSelfTest(engine)})
 
 		case "probe":
 			res := handleProbe(req.Params)

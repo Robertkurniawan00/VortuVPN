@@ -168,6 +168,15 @@ public sealed class CoreIpcClient : IDisposable
     public Task<ShieldStatsResult> GetShieldStatsAsync(CancellationToken ct = default)
         => CallAsync<ShieldStatsResult>("get_shield", null, 3000, ct);
 
+    public Task<ShieldStatsResult> ResetShieldStatsAsync(CancellationToken ct = default)
+        => CallAsync<ShieldStatsResult>("reset_shield_stats", null, 3000, ct);
+
+    public Task<FlushDnsCacheResult> FlushDnsCacheAsync(CancellationToken ct = default)
+        => CallAsync<FlushDnsCacheResult>("flush_dns_cache", null, 3000, ct);
+
+    public Task<NetSelfTestResult> RunNetSelfTestAsync(CancellationToken ct = default)
+        => CallAsync<NetSelfTestResult>("net_self_test", null, 10000, ct);
+
     private static object BuildConnectParams(
         VpnProfile profile,
         bool enableKillSwitch,

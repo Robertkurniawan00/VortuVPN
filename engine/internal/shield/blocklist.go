@@ -192,6 +192,21 @@ func NewBlocklist() *Blocklist {
 func (b *Blocklist) SetEnabled(on bool) { b.enabled.Store(on) }
 func (b *Blocklist) IsEnabled() bool    { return b.enabled.Load() }
 
+// ResetHits clears the blocked hit counter and recent blocked ring buffer.
+func (b *Blocklist) ResetHits() {
+	if b == nil {
+		return
+	}
+	b.hits.Store(0)
+	b.mu.Lock()
+	b.recentHead = 0
+	b.recentLen = 0
+	for i := range b.recentRing {
+		b.recentRing[i] = BlockedEvent{}
+	}
+	b.mu.Unlock()
+}
+
 func (b *Blocklist) SetCategories(cats Categories) {
 	b.mu.Lock()
 	b.categories = cats

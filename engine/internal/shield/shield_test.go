@@ -301,3 +301,99 @@ func TestDnsProxyTruncatedUdpFallsBackToTcp(t *testing.T) {
 		t.Fatalf("expected ANCOUNT=1 from TCP fallback, got %d", an)
 	}
 }
+
+func buildDnsAnswerWithTTL(id uint16, domain string, ttlSec uint32) []byte {
+	q := buildDnsQuery(id, domain)
+	resp := make([]byte, len(q))
+	copy(resp, q)
+	resp[2] = 0x81 // QR=1, RD=1
+	resp[3] = 0x80 // RA=1, NOERROR
+	binary.BigEndian.PutUint16(resp[6:8], 1) // ANCOUNT=1
+	// Compressed pointer to QNAME at offset 12 (0xC00C), TYPE=A, CLASS=IN, TTL, RDLENGTH=4, RDATA=1.2.3.4
+	rr := make([]byte, 16)
+	rr[0] = 0xC0
+	rr[1] = 0x0C
+	binary.BigEndian.PutUint16(rr[2:4], 1)
+	binary.BigEndian.PutUint16(rr[4:6], 1)
+	binary.BigEndian.PutUint32(rr[6:10], ttlSec)
+	binary.BigEndian.PutUint16(rr[10:12], 4)
+	rr[12], rr[13], rr[14], rr[15] = 1, 2, 3, 4
+	return append(resp, rr...)
+}
+
+func TestExtractMinAnswerTTLAndClamping(t *testing.T) {
+	if got := extractMinAnswerTTL(buildDnsAnswerWithTTL(1, "a.example", 5)); got != dnsCacheMinTTL {
+		t.Fatalf("expected min clamp %v, got %v", dnsCacheMinTTL, got)
+	}
+	if got := extractMinAnswerTTL(buildDnsAnswerWithTTL(2, "a.example", 120)); got != 120*time.Second {
+		t.Fatalf("expected 120s, got %v", got)
+	}
+	if got := extractMinAnswerTTL(buildDnsAnswerWithTTL(3, "a.example", 3600)); got != dnsCacheMaxTTL {
+		t.Fatalf("expected max clamp %v, got %v", dnsCacheMaxTTL, got)
+	}
+}
+
+func TestDnsProxyCacheStatsFlushAndBlocklistReset(t *testing.T) {
+	upstreamPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("upstream ListenPacket: %v", err)
+	}
+	defer upstreamPC.Close()
+
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := upstreamPC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 2 {
+				continue
+			}
+			id := binary.BigEndian.Uint16(buf[0:2])
+			ans := buildDnsAnswerWithTTL(id, "cached.example", 120)
+			_, _ = upstreamPC.WriteTo(ans, addr)
+		}
+	}()
+
+	bl := NewBlocklist()
+	_ = bl.CheckHost("doubleclick.net", "DNS")
+	if bl.Stats().BlockedHits != 1 || len(bl.Stats().RecentBlocked) != 1 {
+		t.Fatalf("expected 1 blocked hit and 1 recent event")
+	}
+	bl.ResetHits()
+	if bl.Stats().BlockedHits != 0 || len(bl.Stats().RecentBlocked) != 0 {
+		t.Fatalf("expected ResetHits to clear hits and recent events")
+	}
+
+	dp, err := StartDnsProxy("127.0.0.1:0", upstreamPC.LocalAddr().String(), bl)
+	if err != nil {
+		t.Fatalf("StartDnsProxy: %v", err)
+	}
+	defer dp.Close()
+
+	client, err := net.DialTimeout("udp", dp.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial DnsProxy: %v", err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+
+	resp := make([]byte, 512)
+	for i := 0; i < 2; i++ {
+		if _, err := client.Write(buildDnsQuery(uint16(0x9000+i), "cached.example")); err != nil {
+			t.Fatalf("write query %d: %v", i, err)
+		}
+		if _, err := client.Read(resp); err != nil {
+			t.Fatalf("read resp %d: %v", i, err)
+		}
+	}
+
+	q, hits, misses := dp.CacheStats()
+	if q != 2 || hits != 1 || misses != 1 {
+		t.Fatalf("expected q=2 hits=1 misses=1, got q=%d hits=%d misses=%d", q, hits, misses)
+	}
+	if flushed := dp.FlushCache(); flushed != 1 {
+		t.Fatalf("expected 1 flushed cache entry, got %d", flushed)
+	}
+}

@@ -9,8 +9,11 @@ namespace VortuVPN.App;
 
 public partial class App : System.Windows.Application
 {
+    internal const string ShowWindowEventName = @"Local\VortuVPNShowWindow";
     private static Mutex? _singleInstanceMutex;
     private static bool _ownsSingleInstanceMutex;
+    private static EventWaitHandle? _showWindowEvent;
+    private static RegisteredWaitHandle? _showWindowWaitHandle;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -29,30 +32,44 @@ public partial class App : System.Windows.Application
         {
             if (cmdArgs[i].Equals("--screenshot", StringComparison.OrdinalIgnoreCase) || cmdArgs[i].Equals("/screenshot", StringComparison.OrdinalIgnoreCase))
             {
-                string outPath = (i + 1 < cmdArgs.Length) ? cmdArgs[i + 1] : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "screenshot.png");
+                string outPath = (i + 1 < cmdArgs.Length && !cmdArgs[i + 1].StartsWith('-'))
+                    ? cmdArgs[i + 1]
+                    : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "screenshot.png");
+                string tabName = "Home";
+                for (int j = 0; j < cmdArgs.Length - 1; j++)
+                {
+                    if (cmdArgs[j].Equals("--tab", StringComparison.OrdinalIgnoreCase) || cmdArgs[j].Equals("/tab", StringComparison.OrdinalIgnoreCase))
+                    {
+                        tabName = cmdArgs[j + 1];
+                        break;
+                    }
+                }
                 MainWindow? win = null;
                 try
                 {
+                    const int renderW = 980;
+                    const int renderH = 660;
                     win = new MainWindow(enableTray: false);
+                    win.SelectTab(tabName);
                     var dc = win.DataContext;
                     var content = (FrameworkElement)win.Content;
                     win.Content = null;
 
                     var container = new Border
                     {
-                        Width = 940,
-                        Height = 620,
+                        Width = renderW,
+                        Height = renderH,
                         Background = (System.Windows.Media.Brush)Current.FindResource("BgRoot"),
                         DataContext = dc,
                         Child = content
                     };
 
-                    container.Measure(new System.Windows.Size(940, 620));
-                    container.Arrange(new System.Windows.Rect(0, 0, 940, 620));
+                    container.Measure(new System.Windows.Size(renderW, renderH));
+                    container.Arrange(new System.Windows.Rect(0, 0, renderW, renderH));
                     container.UpdateLayout();
                     Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.Render);
 
-                    var rtb = new RenderTargetBitmap(940, 620, 96, 96, PixelFormats.Pbgra32);
+                    var rtb = new RenderTargetBitmap(renderW, renderH, 96, 96, PixelFormats.Pbgra32);
                     rtb.Render(container);
 
                     var encoder = new PngBitmapEncoder();
@@ -82,21 +99,50 @@ public partial class App : System.Windows.Application
         _ownsSingleInstanceMutex = createdNew;
         if (!createdNew)
         {
-            System.Windows.MessageBox.Show(
-                "VortuVPN is already running (check the Windows System Tray near the clock).",
-                "VortuVPN",
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
+            // Signal the running instance to restore and focus its window instead of showing an error dialog.
+            try
+            {
+                using var wakeEvt = EventWaitHandle.OpenExisting(ShowWindowEventName);
+                wakeEvt.Set();
+            }
+            catch
+            {
+                System.Windows.MessageBox.Show(
+                    "VortuVPN is already running (check the Windows System Tray near the clock).",
+                    "VortuVPN",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
             Shutdown();
             return;
         }
 
         base.OnStartup(e);
-        new MainWindow().Show();
+        var mainWin = new MainWindow();
+        try
+        {
+            _showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowWindowEventName);
+            _showWindowWaitHandle = ThreadPool.RegisterWaitForSingleObject(
+                _showWindowEvent,
+                (_, _) => mainWin.Dispatcher.BeginInvoke(mainWin.RestoreFromTray),
+                null,
+                Timeout.Infinite,
+                executeOnlyOnce: false);
+        }
+        catch
+        {
+            // Non-fatal fallback
+        }
+        mainWin.Show();
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
+        try { _showWindowWaitHandle?.Unregister(null); } catch { }
+        _showWindowWaitHandle = null;
+        _showWindowEvent?.Dispose();
+        _showWindowEvent = null;
+
         if (_ownsSingleInstanceMutex)
         {
             try { _singleInstanceMutex?.ReleaseMutex(); } catch { }

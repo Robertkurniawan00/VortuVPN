@@ -68,6 +68,9 @@ type TunnelStatus struct {
 	ShieldEnabled       bool     `json:"shield_enabled"`
 	ShieldBlockedHits   uint64   `json:"shield_blocked_hits"`
 	ShieldRuleCount     int      `json:"shield_rule_count"`
+	DnsCacheHits        uint64   `json:"dns_cache_hits"`
+	DnsCacheMisses      uint64   `json:"dns_cache_misses"`
+	DnsQueriesTotal     uint64   `json:"dns_queries_total"`
 	ObfsActive          bool     `json:"obfs_active"`
 	RunningAsService    bool     `json:"running_as_service"`
 	IsElevated          bool     `json:"is_elevated"`

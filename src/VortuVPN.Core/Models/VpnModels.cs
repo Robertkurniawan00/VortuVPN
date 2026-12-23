@@ -119,12 +119,34 @@ public sealed class VpnProfile : INotifyPropertyChanged
                 _lastLatencyMs = value;
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(LatencyLabel));
+                OnPropertyChanged(nameof(SignalQuality));
+                OnPropertyChanged(nameof(SignalColorHex));
             }
         }
     }
 
     [JsonIgnore]
     public string LatencyLabel => LastLatencyMs.HasValue ? $"{LastLatencyMs.Value:0} ms" : "-";
+
+    [JsonIgnore]
+    public string SignalQuality => LastLatencyMs switch
+    {
+        null or <= 0 => "Untested",
+        < 60 => "Excellent",
+        < 130 => "Good",
+        < 250 => "Fair",
+        _ => "Poor"
+    };
+
+    [JsonIgnore]
+    public string SignalColorHex => LastLatencyMs switch
+    {
+        null or <= 0 => "#64748B",
+        < 60 => "#10B981",
+        < 130 => "#3B9BFF",
+        < 250 => "#F59E0B",
+        _ => "#F43F5E"
+    };
 
     [JsonIgnore]
     public string FlagUri => $"pack://application:,,,/Resources/Flags/{ResolveCountryCode()}.png";
@@ -258,6 +280,15 @@ public sealed class TunnelStatus
 
     [JsonPropertyName("shield_rule_count")]
     public int ShieldRuleCount { get; set; }
+
+    [JsonPropertyName("dns_cache_hits")]
+    public ulong DnsCacheHits { get; set; }
+
+    [JsonPropertyName("dns_cache_misses")]
+    public ulong DnsCacheMisses { get; set; }
+
+    [JsonPropertyName("dns_queries_total")]
+    public ulong DnsQueriesTotal { get; set; }
 
     [JsonPropertyName("obfs_active")]
     public bool ObfsActive { get; set; }
@@ -415,4 +446,49 @@ public sealed class ShieldStatsResult
 
     [JsonPropertyName("recent_blocked")]
     public List<BlockedEventItem>? RecentBlocked { get; set; }
+}
+
+public sealed class FlushDnsCacheResult
+{
+    [JsonPropertyName("flushed")]
+    public int Flushed { get; set; }
+}
+
+public sealed class NetSelfTestResult
+{
+    [JsonPropertyName("cloudflare_tcp")]
+    public ProbeResult? CloudflareTcp { get; set; }
+
+    [JsonPropertyName("google_tcp")]
+    public ProbeResult? GoogleTcp { get; set; }
+
+    [JsonPropertyName("dns_ok")]
+    public bool DnsOk { get; set; }
+
+    [JsonPropertyName("dns_ms")]
+    public double DnsMs { get; set; }
+
+    [JsonPropertyName("dns_error")]
+    public string? DnsError { get; set; }
+
+    [JsonPropertyName("dns_cache_hits")]
+    public ulong DnsCacheHits { get; set; }
+
+    [JsonPropertyName("dns_cache_miss")]
+    public ulong DnsCacheMiss { get; set; }
+
+    [JsonPropertyName("dns_queries")]
+    public ulong DnsQueries { get; set; }
+
+    [JsonPropertyName("wfp_killswitch")]
+    public bool WfpKillSwitch { get; set; }
+
+    [JsonPropertyName("app_guard_count")]
+    public int AppGuardCount { get; set; }
+
+    [JsonPropertyName("shield_enabled")]
+    public bool ShieldEnabled { get; set; }
+
+    [JsonPropertyName("state")]
+    public string State { get; set; } = string.Empty;
 }

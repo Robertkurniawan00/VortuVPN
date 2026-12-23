@@ -69,9 +69,40 @@ public partial class MainWindow : Window
 
                 var menu = new ContextMenuStrip();
                 menu.Items.Add("Open VortuVPN", null, (_, _) => Dispatcher.Invoke(RestoreFromTray));
-                menu.Items.Add("Connect / Disconnect", null, (_, _) => Dispatcher.Invoke(() => _ = _vm.ToggleConnectAsync()));
+                var connectItem = new ToolStripMenuItem("Connect / Disconnect", null, (_, _) => Dispatcher.Invoke(() => _ = _vm.ToggleConnectAsync()));
+                menu.Items.Add(connectItem);
+
+                var quickServersMenu = new ToolStripMenuItem("Quick Servers (Favorites / Fastest)");
+                menu.Items.Add(quickServersMenu);
+
                 menu.Items.Add(new ToolStripSeparator());
                 menu.Items.Add("Exit VortuVPN", null, (_, _) => Dispatcher.Invoke(() => _ = ExitApplicationAsync()));
+
+                menu.Opening += (_, _) =>
+                {
+                    connectItem.Text = _vm.IsConnected
+                        ? $"Disconnect ({_vm.SelectedProfile?.Name ?? "VPN"})"
+                        : "Quick Connect";
+                    quickServersMenu.DropDownItems.Clear();
+                    var quickList = _vm.GetTrayQuickServers(6);
+                    if (quickList.Count == 0)
+                    {
+                        quickServersMenu.DropDownItems.Add(new ToolStripMenuItem("(No saved servers)") { Enabled = false });
+                    }
+                    else
+                    {
+                        foreach (var srv in quickList)
+                        {
+                            string star = srv.IsFavorite ? "★ " : "";
+                            string lat = srv.LastLatencyMs.HasValue ? $" ({srv.LastLatencyMs.Value:0} ms)" : "";
+                            var item = new ToolStripMenuItem($"{star}{srv.Name}{lat}");
+                            var captured = srv;
+                            item.Click += (_, _) => Dispatcher.Invoke(() => _ = _vm.QuickConnectProfileAsync(captured));
+                            quickServersMenu.DropDownItems.Add(item);
+                        }
+                    }
+                };
+
                 _trayIcon.ContextMenuStrip = menu;
                 _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(RestoreFromTray);
             }
@@ -87,6 +118,11 @@ public partial class MainWindow : Window
             {
                 UpdateTrayVisuals();
             }
+        };
+
+        _vm.ResetPasswordBoxRequested += () =>
+        {
+            Dispatcher.BeginInvoke(() => ImportPasswordBox?.Clear());
         };
 
         _vm.StatusNotificationRequested += (title, msg) =>
@@ -217,11 +253,23 @@ public partial class MainWindow : Window
     private void Nav_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not System.Windows.Controls.RadioButton rb || rb.Tag is not string tag) return;
-        TabHome.Visibility = tag == "Home" ? Visibility.Visible : Visibility.Collapsed;
-        TabServers.Visibility = tag == "Servers" ? Visibility.Visible : Visibility.Collapsed;
-        TabProtection.Visibility = tag == "Protection" ? Visibility.Visible : Visibility.Collapsed;
-        TabSpeed.Visibility = tag == "Speed" ? Visibility.Visible : Visibility.Collapsed;
-        TabSettings.Visibility = tag == "Settings" ? Visibility.Visible : Visibility.Collapsed;
+        SelectTab(tag);
+    }
+
+    public void SelectTab(string tag)
+    {
+        string normalized = (tag ?? "Home").Trim();
+        TabHome.Visibility = normalized.Equals("Home", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
+        TabServers.Visibility = normalized.Equals("Servers", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
+        TabProtection.Visibility = normalized.Equals("Protection", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
+        TabSpeed.Visibility = normalized.Equals("Speed", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
+        TabSettings.Visibility = normalized.Equals("Settings", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
+
+        NavHome.IsChecked = TabHome.Visibility == Visibility.Visible;
+        NavServers.IsChecked = TabServers.Visibility == Visibility.Visible;
+        NavProtection.IsChecked = TabProtection.Visibility == Visibility.Visible;
+        NavSpeed.IsChecked = TabSpeed.Visibility == Visibility.Visible;
+        NavSettings.IsChecked = TabSettings.Visibility == Visibility.Visible;
     }
 
     private void LocationList_DoubleClick(object sender, MouseButtonEventArgs e)
@@ -241,11 +289,14 @@ public partial class MainWindow : Window
         }
     }
 
-    private void RestoreFromTray()
+    internal void RestoreFromTray()
     {
         Show();
-        WindowState = WindowState.Normal;
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
+        Topmost = true;
+        Topmost = false;
+        Focus();
     }
 
     private void CleanupTray()

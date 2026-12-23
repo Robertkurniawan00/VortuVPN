@@ -3,6 +3,8 @@
 package main
 
 import (
+	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/vortuvpn/engine/internal/ipc"
@@ -74,5 +76,42 @@ func TestCatalogFindAndBlacklist(t *testing.T) {
 	}
 	if !isCatalogEndpointDead("1.1.1.2:1194") {
 		t.Fatalf("expected removed endpoint to be blacklisted")
+	}
+}
+
+func TestBridgeTokenPersistenceAcrossRestart(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "bridge.token")
+	eng1 := newEngineWithTokenPath(false, tokenFile)
+	tok1 := eng1.GetBridgeToken()
+	if !isValidHexToken(tok1) {
+		t.Fatalf("expected valid 48-char hex token, got %q", tok1)
+	}
+
+	eng2 := newEngineWithTokenPath(false, tokenFile)
+	if eng2.GetBridgeToken() != tok1 {
+		t.Fatalf("expected reloaded engine to keep persisted token %s, got %s", tok1, eng2.GetBridgeToken())
+	}
+
+	tok2 := eng2.RotateBridgeToken()
+	if tok2 == tok1 {
+		t.Fatalf("expected rotated token to differ")
+	}
+
+	eng3 := newEngineWithTokenPath(false, tokenFile)
+	if eng3.GetBridgeToken() != tok2 {
+		t.Fatalf("expected rotated token to persist across restart")
+	}
+}
+
+func TestResolveBypassDomainCIDRsWithContext(t *testing.T) {
+	got := resolveBypassDomainCIDRs(context.Background(), []string{"1.1.1.1", "1.1.1.1", "  *.8.8.8.8 "})
+	if len(got) != 2 || got[0] != "1.1.1.1/32" || got[1] != "8.8.8.8/32" {
+		t.Fatalf("unexpected resolved CIDRs: %#v", got)
+	}
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if out := resolveBypassDomainCIDRs(cancelledCtx, []string{"1.1.1.1"}); len(out) != 0 {
+		t.Fatalf("expected cancelled context to bail immediately, got %#v", out)
 	}
 }

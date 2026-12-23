@@ -27,7 +27,7 @@ public static class VpnGateDirectoryService
         CancellationToken ct = default)
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, ApiUrl);
-        req.Headers.UserAgent.ParseAdd("VortuVPN/1.0");
+        req.Headers.UserAgent.ParseAdd("VortuVPN/1.3");
         using var resp = await Http.SendAsync(req, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         string csv = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);

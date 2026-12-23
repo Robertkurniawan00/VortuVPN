@@ -76,6 +76,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private string _appGuardRulesText = "No apps configured. Add a .exe below to block or lock to VPN.";
     private string _shieldSummary = "Standby";
     private string _shieldRecentText = "No blocked threat/tracker hits recorded yet.";
+    private string _dnsCacheSummaryText = "DNS Cache: standby";
+    private string _selfTestSummaryText = "Run self-test to verify DNS resolution, TCP egress, WFP & Shield status.";
+    private RunningAppItem? _selectedRunningApp;
     private string _customBlockedDomainsText = string.Empty;
     private string _allowlistDomainsText = string.Empty;
 
@@ -110,10 +113,12 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private string _discoveryStatusText = "Search public relays by country, protocol, or URL.";
 
     public event Action<string, string>? StatusNotificationRequested;
+    public event Action? ResetPasswordBoxRequested;
 
     public ObservableCollection<VpnProfile> Profiles { get; } = [];
     public ICollectionView FilteredProfiles { get; }
     public ObservableCollection<AppGuardRuleItem> AppGuardItems { get; } = [];
+    public ObservableCollection<RunningAppItem> RunningApps { get; } = [];
     public ObservableCollection<SpeedHistoryRow> SpeedHistory { get; } = [];
     public ObservableCollection<string> Logs { get; } = [];
     public ICollectionView FilteredLogs { get; }
@@ -212,6 +217,12 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
         AddBlockedAppCommand = new AsyncRelayCommand(() => AddAppGuardExeAsync(vpnOnly: false), null, onErr);
         AddVpnOnlyAppCommand = new AsyncRelayCommand(() => AddAppGuardExeAsync(vpnOnly: true), null, onErr);
+        RefreshRunningAppsCommand = new AsyncRelayCommand(RefreshRunningAppsAsync, null, onErr);
+        AddRunningAppBlockedCommand = new AsyncRelayCommand(() => AddSelectedRunningAppAsync(vpnOnly: false), () => SelectedRunningApp is not null, onErr);
+        AddRunningAppVpnOnlyCommand = new AsyncRelayCommand(() => AddSelectedRunningAppAsync(vpnOnly: true), () => SelectedRunningApp is not null, onErr);
+        FlushDnsCacheCommand = new AsyncRelayCommand(FlushDnsCacheAsync, null, onErr);
+        ResetShieldStatsCommand = new AsyncRelayCommand(ResetShieldStatsAsync, null, onErr);
+        RunSelfTestCommand = new AsyncRelayCommand(RunSelfTestAsync, () => !IsBusy, onErr);
         RemoveAppGuardItemCommand = new RelayCommand<AppGuardRuleItem>(item => _ = RemoveAppGuardItemAsync(item));
         ToggleAppGuardModeCommand = new RelayCommand<AppGuardRuleItem>(item => _ = ToggleAppGuardModeAsync(item));
         ClearAppGuardCommand = new AsyncRelayCommand(ClearAppGuardAsync, null, onErr);
@@ -225,8 +236,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
         RefreshAppGuardText();
         RunSmartAppAudit();
+        _ = RefreshRunningAppsAsync();
 
-        AppendLog($"[{DateTime.Now:HH:mm:ss}] VortuVPN v1.2 initialized (Admin={Win32Network.IsRunningElevated()}, Profiles={Profiles.Count}).");
+        AppendLog($"[{DateTime.Now:HH:mm:ss}] VortuVPN v1.3 initialized (Admin={Win32Network.IsRunningElevated()}, Profiles={Profiles.Count}).");
         CheckDnsResolvers();
         _ = RefreshServiceStatusAsync();
         _ = SyncProtectionOnStartupAsync();
@@ -275,6 +287,12 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public RelayCommand ClearLogsCommand { get; }
     public AsyncRelayCommand AddBlockedAppCommand { get; }
     public AsyncRelayCommand AddVpnOnlyAppCommand { get; }
+    public AsyncRelayCommand RefreshRunningAppsCommand { get; }
+    public AsyncRelayCommand AddRunningAppBlockedCommand { get; }
+    public AsyncRelayCommand AddRunningAppVpnOnlyCommand { get; }
+    public AsyncRelayCommand FlushDnsCacheCommand { get; }
+    public AsyncRelayCommand ResetShieldStatsCommand { get; }
+    public AsyncRelayCommand RunSelfTestCommand { get; }
     public RelayCommand<AppGuardRuleItem> RemoveAppGuardItemCommand { get; }
     public RelayCommand<AppGuardRuleItem> ToggleAppGuardModeCommand { get; }
     public AsyncRelayCommand ClearAppGuardCommand { get; }
@@ -661,6 +679,55 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public string AppGuardRulesText { get => _appGuardRulesText; set => SetProperty(ref _appGuardRulesText, value); }
     public string ShieldSummary { get => _shieldSummary; set => SetProperty(ref _shieldSummary, value); }
     public string ShieldRecentText { get => _shieldRecentText; set => SetProperty(ref _shieldRecentText, value); }
+    public string DnsCacheSummaryText { get => _dnsCacheSummaryText; set => SetProperty(ref _dnsCacheSummaryText, value); }
+    public string SelfTestSummaryText { get => _selfTestSummaryText; set => SetProperty(ref _selfTestSummaryText, value); }
+    public RunningAppItem? SelectedRunningApp
+    {
+        get => _selectedRunningApp;
+        set
+        {
+            if (SetProperty(ref _selectedRunningApp, value))
+            {
+                AddRunningAppBlockedCommand?.RaiseCanExecuteChanged();
+                AddRunningAppVpnOnlyCommand?.RaiseCanExecuteChanged();
+            }
+        }
+    }
+    public string DefaultDnsPreset
+    {
+        get => DnsPresetOptions.Contains(_settings.DefaultDnsPreset) ? _settings.DefaultDnsPreset : DnsPresetOptions[0];
+        set
+        {
+            if (!string.IsNullOrWhiteSpace(value) && _settings.DefaultDnsPreset != value)
+            {
+                _settings.DefaultDnsPreset = value;
+                _settingsStore.Save(_settings);
+                OnPropertyChanged();
+            }
+        }
+    }
+    public string DefaultMtuPreset
+    {
+        get => _settings.DefaultMtu switch
+        {
+            <= 1280 => MtuPresetOptions[2],
+            <= 1380 => MtuPresetOptions[1],
+            _ => MtuPresetOptions[0]
+        };
+        set
+        {
+            if (string.IsNullOrWhiteSpace(value)) return;
+            int mtu = value.StartsWith("1280", StringComparison.Ordinal) ? 1280
+                : value.StartsWith("1380", StringComparison.Ordinal) ? 1380
+                : 1420;
+            if (_settings.DefaultMtu != mtu)
+            {
+                _settings.DefaultMtu = mtu;
+                _settingsStore.Save(_settings);
+                OnPropertyChanged();
+            }
+        }
+    }
     public string CustomBlockedDomainsText
     {
         get => _customBlockedDomainsText;
@@ -710,6 +777,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         ImportUrlCommand.RaiseCanExecuteChanged();
         RunSpeedTestCommand.RaiseCanExecuteChanged();
         RunStreamingAuditCommand.RaiseCanExecuteChanged();
+        RunSelfTestCommand?.RaiseCanExecuteChanged();
         GenerateServerBundleCommand.RaiseCanExecuteChanged();
         InstallServiceCommand.RaiseCanExecuteChanged();
         UninstallServiceCommand.RaiseCanExecuteChanged();
@@ -1238,6 +1306,134 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _protectionStore.Save(_protection);
         RefreshAppGuardText();
         await SyncAppGuardToCoreAsync();
+    }
+
+    private async Task RefreshRunningAppsAsync()
+    {
+        var apps = await Task.Run(RunningAppsProvider.GetRunningApps).ConfigureAwait(false);
+        var disp = System.Windows.Application.Current?.Dispatcher;
+        if (disp is null) return;
+        await disp.InvokeAsync(() =>
+        {
+            string? prevPath = SelectedRunningApp?.FullPath;
+            RunningApps.Clear();
+            foreach (var a in apps) RunningApps.Add(a);
+            SelectedRunningApp = prevPath is not null
+                ? RunningApps.FirstOrDefault(a => string.Equals(a.FullPath, prevPath, StringComparison.OrdinalIgnoreCase)) ?? RunningApps.FirstOrDefault()
+                : RunningApps.FirstOrDefault();
+        });
+    }
+
+    private async Task AddSelectedRunningAppAsync(bool vpnOnly)
+    {
+        var item = SelectedRunningApp;
+        if (item is null) return;
+        string path = item.FullPath;
+        _protection.BlockedApps.RemoveAll(x => string.Equals(x, path, StringComparison.OrdinalIgnoreCase));
+        _protection.VpnOnlyApps.RemoveAll(x => string.Equals(x, path, StringComparison.OrdinalIgnoreCase));
+        if (vpnOnly) _protection.VpnOnlyApps.Add(path);
+        else _protection.BlockedApps.Add(path);
+        _protectionStore.Save(_protection);
+        RefreshAppGuardText();
+        await SyncAppGuardToCoreAsync();
+        AppendLog($"Added running app '{item.FileName}' as {(vpnOnly ? "VPN-ONLY" : "BLOCK ALL")}.");
+    }
+
+    private async Task FlushDnsCacheAsync()
+    {
+        try
+        {
+            if (!await TunnelManager.IsPipeReachableAsync(_cts.Token))
+            {
+                AppendLog("[warn] Core daemon is not running; no active DNS cache to flush.");
+                return;
+            }
+            var res = await _tunnel.Ipc.FlushDnsCacheAsync(_cts.Token);
+            DnsCacheSummaryText = $"DNS Cache flushed ({res.Flushed} cleared)";
+            AppendLog($"Flushed {res.Flushed} cached DNS record(s) from Threat Shield.");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[warn] DNS cache flush failed: {ex.Message}");
+        }
+    }
+
+    private async Task ResetShieldStatsAsync()
+    {
+        try
+        {
+            if (!await TunnelManager.IsPipeReachableAsync(_cts.Token))
+            {
+                ShieldRecentText = "No blocked threat/tracker hits recorded yet.";
+                return;
+            }
+            var stats = await _tunnel.Ipc.ResetShieldStatsAsync(_cts.Token);
+            ApplyShieldStats(stats);
+            AppendLog("Reset Threat Shield hit counter and recent blocked log.");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[warn] Reset shield stats failed: {ex.Message}");
+        }
+    }
+
+    private async Task RunSelfTestAsync()
+    {
+        EnterBusy();
+        SelfTestSummaryText = "Running core network self-test (DNS + 1.1.1.1 + 8.8.8.8 + WFP)...";
+        try
+        {
+            if (!await TunnelManager.IsPipeReachableAsync(_cts.Token))
+            {
+                SelfTestSummaryText = "Core daemon is offline. Connect or install background service first.";
+                return;
+            }
+            var r = await _tunnel.Ipc.RunNetSelfTestAsync(_cts.Token);
+            string cf = r.CloudflareTcp?.Reachable == true ? $"{r.CloudflareTcp.LatencyMs:0.0} ms" : "FAIL";
+            string gg = r.GoogleTcp?.Reachable == true ? $"{r.GoogleTcp.LatencyMs:0.0} ms" : "FAIL";
+            string dns = r.DnsOk ? $"OK ({r.DnsMs:0.0} ms)" : $"FAIL ({r.DnsError})";
+            SelfTestSummaryText =
+                $"State: {r.State}  |  WFP Kill-Switch: {(r.WfpKillSwitch ? "ARMED" : "Off")}  |  App Guard: {r.AppGuardCount} filters\n" +
+                $"TCP 1.1.1.1:443: {cf}  |  TCP 8.8.8.8:443: {gg}  |  DNS: {dns}\n" +
+                $"Shield: {(r.ShieldEnabled ? "Active" : "Paused")}  |  DNS Cache: {r.DnsCacheHits} hits / {r.DnsCacheMiss} misses ({r.DnsQueries} total)";
+            AppendLog($"Self-Test: CF={cf}, GG={gg}, DNS={dns}, WFP={r.WfpKillSwitch}");
+        }
+        catch (Exception ex)
+        {
+            SelfTestSummaryText = $"Self-test failed: {ex.Message}";
+            AppendLog($"[error] Network self-test failed: {ex.Message}");
+        }
+        finally
+        {
+            ExitBusy();
+        }
+    }
+
+    public List<VpnProfile> GetTrayQuickServers(int max = 6)
+    {
+        return Profiles
+            .OrderByDescending(p => p.IsFavorite)
+            .ThenBy(p => p.LastLatencyMs ?? double.MaxValue)
+            .Take(max)
+            .ToList();
+    }
+
+    public async Task QuickConnectProfileAsync(VpnProfile profile)
+    {
+        if (profile is null) return;
+        SelectedProfile = profile;
+        if (IsConnected && ReferenceEquals(_tunnel.ActiveProfile, profile))
+        {
+            return;
+        }
+        if (IsConnected || IsConnecting)
+        {
+            await SwitchTunnelFromExtensionAsync(profile);
+        }
+        else
+        {
+            await ToggleConnectAsync();
+        }
     }
 
     private async Task ClearAppGuardAsync()
@@ -1781,6 +1977,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             RaceNodesCommand.RaiseCanExecuteChanged();
             ImportConfText = string.Empty;
             ImportOvpnPassword = string.Empty;
+            ResetPasswordBoxRequested?.Invoke();
             AppendLog($"Imported {imported.Count} {(imported[0].IsOpenVpn ? "OpenVPN" : "WireGuard")} profile(s).");
         }
         catch (Exception ex)
@@ -2294,6 +2491,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         ShieldSummary = st.ShieldEnabled
             ? $"Active · {st.ShieldRuleCount} rules · {st.ShieldBlockedHits} blocked"
             : $"Paused · {st.ShieldRuleCount} rules";
+        if (st.DnsQueriesTotal > 0)
+        {
+            double hitPct = (st.DnsCacheHits * 100.0) / st.DnsQueriesTotal;
+            DnsCacheSummaryText = $"DNS Cache: {hitPct:0}% hit ({st.DnsCacheHits}/{st.DnsQueriesTotal})";
+        }
+        else
+        {
+            DnsCacheSummaryText = st.ShieldEnabled ? "DNS Cache: warm (0 queries)" : "DNS Cache: paused";
+        }
         if (st.ProxyPort > 0)
         {
             string pBytes = FormatBytes(st.ProxyRxBytes + st.ProxyTxBytes);

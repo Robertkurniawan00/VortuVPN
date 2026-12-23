@@ -392,7 +392,7 @@ public static partial class InternetConfigDiscoveryService
                 throw new InvalidOperationException($"Blocked unsafe or non-public URL target: {currentUrl}");
             }
             using var req = new HttpRequestMessage(HttpMethod.Get, currentUrl);
-            req.Headers.UserAgent.ParseAdd("VortuVPN/1.2");
+            req.Headers.UserAgent.ParseAdd("VortuVPN/1.3");
             req.Headers.Accept.ParseAdd("application/vnd.github+json, text/plain, */*");
             using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if ((int)resp.StatusCode is 301 or 302 or 303 or 307 or 308 && resp.Headers.Location is { } loc)

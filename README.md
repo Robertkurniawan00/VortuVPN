@@ -1,12 +1,30 @@
 # VortuVPN
 
 <p align="center">
-  <img src="assets/vortuvpn_logo.png" alt="VortuVPN Logo" width="120" />
+  <img src="assets/vortuvpn_logo.png" alt="VortuVPN Logo" width="128" />
 </p>
 
 <p align="center">
-  <strong>v1.2.0</strong> · Open-source Layer-3 VPN client, kernel WFP leak protection, DNS Threat &amp; Ad Shield, browser companion extension, and self-hosted WireGuard server for Windows &amp; Linux.
+  <strong>v1.3.0</strong> · Open-source Layer-3 VPN client, kernel WFP leak protection, DNS Threat &amp; Ad Shield, browser companion extension, and self-hosted WireGuard server for Windows &amp; Linux.
 </p>
+
+---
+
+## What's New in v1.3.0
+- **New Geometric V-Shield Brand & Electric-Blue Theme**: Redesigned transparent interlocking V-shield logo (`assets/vortuvpn_logo.png`, rounded navy badge `vortuvpn-shortcut.ico`, multi-size `.ico`, and extension icons) paired with a cohesive Electric Blue (`#3B9BFF` / `#60A5FA`) + Deep Navy theme across both the WPF desktop client and Chrome extension.
+- **Persistent Extension Pairing Token**: `vortuvpn-core` now persists its CSPRNG `bridge.token` (`0600`) across service restarts/reboots so you no longer need to re-pair the Chrome extension every time Windows restarts (rotation still supported).
+- **Upgraded DNS Threat Shield Engine**: Real RFC 1035 minimum-answer TTL parsing (clamped 15s–5m), **hedged parallel upstream failover** (300 ms hedge eliminates multi-second stalls on blocked resolvers), atomic DNS cache telemetry (`Queries / Hits / Misses`), `Flush Cache` and `Reset Hits` IPC actions, and context-aware bypass domain resolution (3s per-domain timeout).
+- **Major Desktop UX Upgrades**:
+  - **Single-instance tray wake** via `Local\VortuVPNShowWindow` event handle (re-launching the shortcut smoothly restores the running window instead of showing a popup dialog).
+  - **Running Apps Picker** in `Protection` tab for one-click `Block` / `VPN-Only` WFP rules on active user processes.
+  - **Network Self-Test** card in `Speed Test` tab (DNS resolution + TCP 1.1.1.1/8.8.8.8 + WFP/Shield/Cache health check).
+  - **Dynamic System Tray Quick Servers** submenu (Favorites & lowest-latency servers).
+  - **Signal Quality Indicators** on every server row (Excellent / Good / Fair / Poor color dots) & wired global Default DNS / MTU preferences.
+  - Cleared `PasswordBox` automatically after importing `.ovpn` profiles.
+- **Chrome Extension Security & Performance Fixes**:
+  - Replaced plaintext `http://ip-api.com` GeoIP fallback with **`https://ipwho.is`**.
+  - Fixed Desktop Shield-Proxy-Only popup state to show an accurate amber **`SHD`** badge and amber power button when the L3 VPN tunnel is off.
+  - Deduplicated `syncAllWithCore` updates so 1.5s popup polling stops spamming `chrome.proxy.settings` / `webRTCIPHandlingPolicy` / `declarativeNetRequest` APIs when nothing changed.
 
 ---
 
@@ -71,12 +89,12 @@
 | :--- | :--- | :--- |
 | **`src/VortuVPN.App`** | C# (.NET 8 WPF) | Desktop client (`Home`, `Servers`, `Protection`, `Speed Test`, `Settings`) and dynamic system tray. |
 | **`src/VortuVPN.Core`** | C# (.NET 8) | DPAPI vault, settings/protection stores, IPC client, diagnostics, discovery, and config parsers. |
-| **`src/VortuVPN.Core.Tests`** | C# (.NET 8) | Automated verification suite (11 core tests). |
+| **`src/VortuVPN.Core.Tests`** | C# (.NET 8) | Automated verification suite (12 core tests). |
 | **`engine/cmd/vortuvpn-core`** | Go 1.23 | Privileged background service, tunnel orchestrator, DNS/HTTP/SOCKS5 engines, and token-secured bridge. |
 | **`engine/cmd/vortuvpn-server`** | Go 1.23 | Standalone WireGuard server with peer management and per-peer `/stats`. |
 | **`native/VortuVPN.Wfp`** | C (Win32 WFP) | Dynamic kernel WFP sublayer for fail-closed kill-switch, LAN DNS blocking, and per-app locks. |
 | **`extension/`** | JavaScript (MV3) | Browser companion with pairing token auth, WebRTC protection, and 65 DNR rules. |
-| **`deploy/`** | Shell / Docker / Inno | Hardened systemd installer, Docker image, and Inno Setup installer (`1.2.0`). |
+| **`deploy/`** | Shell / Docker / Inno | Hardened systemd installer, Docker image, and Inno Setup installer (`1.3.0`). |
 | **`.github/workflows/ci.yml`** | GitHub Actions | Automated CI for Go tests/builds, Zig WFP DLL, .NET 8 build/tests, and extension checks. |
 
 ---

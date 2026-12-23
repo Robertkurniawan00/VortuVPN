@@ -27,7 +27,7 @@ public static class NetworkDiagnostics
             cfCts.CancelAfter(TimeSpan.FromSeconds(5));
             var sw = Stopwatch.StartNew();
             using var req = new HttpRequestMessage(HttpMethod.Get, "https://1.1.1.1/cdn-cgi/trace");
-            req.Headers.UserAgent.ParseAdd("VortuVPN/1.2");
+            req.Headers.UserAgent.ParseAdd("VortuVPN/1.3");
             using var resp = await Http.SendAsync(req, cfCts.Token).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
             string body = await resp.Content.ReadAsStringAsync(cfCts.Token).ConfigureAwait(false);
@@ -65,7 +65,7 @@ public static class NetworkDiagnostics
             geoCts.CancelAfter(TimeSpan.FromSeconds(5));
             var sw = Stopwatch.StartNew();
             using var req = new HttpRequestMessage(HttpMethod.Get, "https://ipwho.is/?fields=ip,country_code,connection");
-            req.Headers.UserAgent.ParseAdd("VortuVPN/1.2");
+            req.Headers.UserAgent.ParseAdd("VortuVPN/1.3");
             using var resp = await Http.SendAsync(req, geoCts.Token).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
             string json = await resp.Content.ReadAsStringAsync(geoCts.Token).ConfigureAwait(false);
@@ -98,7 +98,7 @@ public static class NetworkDiagnostics
         ipifyCts.CancelAfter(TimeSpan.FromSeconds(5));
         var sw3 = Stopwatch.StartNew();
         using var req3 = new HttpRequestMessage(HttpMethod.Get, "https://api.ipify.org?format=json");
-        req3.Headers.UserAgent.ParseAdd("VortuVPN/1.2");
+        req3.Headers.UserAgent.ParseAdd("VortuVPN/1.3");
         using var resp3 = await Http.SendAsync(req3, ipifyCts.Token).ConfigureAwait(false);
         resp3.EnsureSuccessStatusCode();
         string j3 = await resp3.Content.ReadAsStringAsync(ipifyCts.Token).ConfigureAwait(false);
@@ -124,7 +124,7 @@ public static class NetworkDiagnostics
 
         const int maxBytes = 2_000_000;
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-        req.Headers.UserAgent.ParseAdd("VortuVPN/1.2");
+        req.Headers.UserAgent.ParseAdd("VortuVPN/1.3");
         using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         if (resp.Content.Headers.ContentLength is > maxBytes)

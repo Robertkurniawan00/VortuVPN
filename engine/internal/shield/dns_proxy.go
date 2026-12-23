@@ -1,6 +1,7 @@
 package shield
 
 import (
+	"context"
 	"encoding/binary"
 	"net"
 	"strconv"
@@ -14,6 +15,8 @@ const (
 	dnsCacheMaxEntries = 512
 	dnsCacheMinTTL     = 15 * time.Second
 	dnsCacheMaxTTL     = 5 * time.Minute
+	dnsCacheDefaultTTL = 60 * time.Second
+	dnsHedgeDelay      = 300 * time.Millisecond
 )
 
 type dnsCacheEntry struct {
@@ -23,14 +26,17 @@ type dnsCacheEntry struct {
 
 // DnsProxy provides an RFC 1035 loopback UDP+TCP DNS filter with TTL-aware caching
 // that answers blocked threat/tracker/telemetry domains immediately with NXDOMAIN
-// and forwards clean queries to configured upstream DNS resolvers.
+// and forwards clean queries to configured upstream DNS resolvers with hedged failover.
 type DnsProxy struct {
-	pc        net.PacketConn
-	tcpLn     net.Listener
-	upstreams []string
-	bl        *Blocklist
-	sem       chan struct{}
-	closed    atomic.Bool
+	pc           net.PacketConn
+	tcpLn        net.Listener
+	upstreams    []string
+	bl           *Blocklist
+	sem          chan struct{}
+	closed       atomic.Bool
+	queriesTotal atomic.Uint64
+	cacheHits    atomic.Uint64
+	cacheMisses  atomic.Uint64
 
 	cacheMu sync.RWMutex
 	cache   map[string]dnsCacheEntry
@@ -212,6 +218,24 @@ func (dp *DnsProxy) cacheLookup(key string, txID []byte) ([]byte, bool) {
 	return out, true
 }
 
+func (dp *DnsProxy) CacheStats() (queries, hits, misses uint64) {
+	if dp == nil {
+		return 0, 0, 0
+	}
+	return dp.queriesTotal.Load(), dp.cacheHits.Load(), dp.cacheMisses.Load()
+}
+
+func (dp *DnsProxy) FlushCache() int {
+	if dp == nil {
+		return 0
+	}
+	dp.cacheMu.Lock()
+	removed := len(dp.cache)
+	clear(dp.cache)
+	dp.cacheMu.Unlock()
+	return removed
+}
+
 func (dp *DnsProxy) cacheStore(key string, resp []byte) {
 	if len(resp) < 12 || (resp[3]&0x0F) != 0 {
 		return
@@ -222,12 +246,7 @@ func (dp *DnsProxy) cacheStore(key string, resp []byte) {
 	}
 	copied := make([]byte, len(resp))
 	copy(copied, resp)
-	ttl := 60 * time.Second
-	if ttl < dnsCacheMinTTL {
-		ttl = dnsCacheMinTTL
-	} else if ttl > dnsCacheMaxTTL {
-		ttl = dnsCacheMaxTTL
-	}
+	ttl := extractMinAnswerTTL(resp)
 
 	dp.cacheMu.Lock()
 	if len(dp.cache) >= dnsCacheMaxEntries {
@@ -248,7 +267,81 @@ func (dp *DnsProxy) cacheStore(key string, resp []byte) {
 	dp.cacheMu.Unlock()
 }
 
+// skipDnsName skips an RFC 1035 domain name (including compression pointers) and returns the next offset.
+func skipDnsName(pkt []byte, off int) (int, bool) {
+	for i := 0; i < 64 && off < len(pkt); i++ {
+		l := int(pkt[off])
+		if l == 0 {
+			return off + 1, true
+		}
+		if (l & 0xC0) == 0xC0 {
+			if off+1 >= len(pkt) {
+				return 0, false
+			}
+			return off + 2, true
+		}
+		if (l & 0xC0) != 0 {
+			return 0, false
+		}
+		off += 1 + l
+		if off > len(pkt) {
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// extractMinAnswerTTL returns the smallest TTL across answer RRs in resp, clamped to [dnsCacheMinTTL, dnsCacheMaxTTL].
+func extractMinAnswerTTL(resp []byte) time.Duration {
+	if len(resp) < 12 {
+		return dnsCacheDefaultTTL
+	}
+	qdCount := int(binary.BigEndian.Uint16(resp[4:6]))
+	anCount := int(binary.BigEndian.Uint16(resp[6:8]))
+	if anCount == 0 {
+		return dnsCacheDefaultTTL
+	}
+	off := 12
+	for i := 0; i < qdCount; i++ {
+		next, ok := skipDnsName(resp, off)
+		if !ok || next+4 > len(resp) {
+			return dnsCacheDefaultTTL
+		}
+		off = next + 4
+	}
+	found := false
+	minTTL := uint32(0)
+	for i := 0; i < anCount; i++ {
+		next, ok := skipDnsName(resp, off)
+		if !ok || next+10 > len(resp) {
+			break
+		}
+		ttlSec := binary.BigEndian.Uint32(resp[next+4 : next+8])
+		rdLen := int(binary.BigEndian.Uint16(resp[next+8 : next+10]))
+		off = next + 10 + rdLen
+		if off > len(resp) {
+			break
+		}
+		if !found || ttlSec < minTTL {
+			minTTL = ttlSec
+			found = true
+		}
+	}
+	if !found {
+		return dnsCacheDefaultTTL
+	}
+	d := time.Duration(minTTL) * time.Second
+	if d < dnsCacheMinTTL {
+		return dnsCacheMinTTL
+	}
+	if d > dnsCacheMaxTTL {
+		return dnsCacheMaxTTL
+	}
+	return d
+}
+
 func (dp *DnsProxy) resolveQuery(pkt []byte, source string) []byte {
+	dp.queriesTotal.Add(1)
 	qname, endOffset, ok := ParseFirstQuestionName(pkt)
 	if ok && dp.bl != nil && dp.bl.CheckHost(qname, source) {
 		return BuildNxDomainResponse(pkt, endOffset)
@@ -258,42 +351,118 @@ func (dp *DnsProxy) resolveQuery(pkt []byte, source string) []byte {
 	if ok {
 		key = dnsCacheKey(qname, pkt, endOffset)
 		if cached, hit := dp.cacheLookup(key, pkt[:2]); hit {
+			dp.cacheHits.Add(1)
 			return cached
 		}
+		dp.cacheMisses.Add(1)
 	}
 
-	respBuf := make([]byte, 4096)
-	for _, upstream := range dp.upstreams {
-		conn, err := net.DialTimeout("udp", upstream, 900*time.Millisecond)
-		if err != nil {
-			continue
+	if ans := dp.queryUpstreamsHedged(pkt); len(ans) >= 12 {
+		if key != "" {
+			dp.cacheStore(key, ans)
 		}
-		_ = conn.SetDeadline(time.Now().Add(1200 * time.Millisecond))
-		_, wErr := conn.Write(pkt)
-		if wErr == nil {
-			rn, rErr := conn.Read(respBuf)
-			if rErr == nil && rn >= 12 {
-				_ = conn.Close()
-				if (respBuf[2] & 0x02) != 0 {
-					if tcpResp := forwardDnsTCP(upstream, pkt); len(tcpResp) >= 12 {
-						if key != "" {
-							dp.cacheStore(key, tcpResp)
-						}
-						return tcpResp
-					}
+		return ans
+	}
+	return BuildServFailResponse(pkt, endOffset)
+}
+
+func (dp *DnsProxy) queryUpstreamOnce(ctx context.Context, upstream string, pkt []byte) []byte {
+	d := net.Dialer{Timeout: 900 * time.Millisecond}
+	conn, err := d.DialContext(ctx, "udp", upstream)
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+
+	deadline := time.Now().Add(1200 * time.Millisecond)
+	if ctxDeadline, has := ctx.Deadline(); has && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = conn.SetDeadline(deadline)
+
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stopWatch()
+
+	if _, err := conn.Write(pkt); err != nil {
+		return nil
+	}
+	respBuf := make([]byte, 4096)
+	rn, err := conn.Read(respBuf)
+	if err != nil || rn < 12 {
+		return nil
+	}
+	if (respBuf[2] & 0x02) != 0 {
+		if tcpResp := forwardDnsTCP(upstream, pkt); len(tcpResp) >= 12 {
+			return tcpResp
+		}
+	}
+	ans := make([]byte, rn)
+	copy(ans, respBuf[:rn])
+	return ans
+}
+
+// queryUpstreamsHedged starts with the primary upstream and fires secondary upstreams
+// after dnsHedgeDelay (or immediately on failure), returning the first valid reply.
+func (dp *DnsProxy) queryUpstreamsHedged(pkt []byte) []byte {
+	if len(dp.upstreams) == 0 {
+		return nil
+	}
+	if len(dp.upstreams) == 1 {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		return dp.queryUpstreamOnce(ctx, dp.upstreams[0], pkt)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
+	defer cancel()
+
+	resCh := make(chan []byte, len(dp.upstreams))
+	launched := 0
+	launch := func(idx int) {
+		launched++
+		go func(u string) {
+			resCh <- dp.queryUpstreamOnce(ctx, u, pkt)
+		}(dp.upstreams[idx])
+	}
+
+	launch(0)
+	failures := 0
+	timer := time.NewTimer(dnsHedgeDelay)
+	defer timer.Stop()
+
+	for failures < len(dp.upstreams) {
+		if launched < len(dp.upstreams) {
+			select {
+			case resp := <-resCh:
+				if len(resp) >= 12 {
+					return resp
 				}
-				ans := make([]byte, rn)
-				copy(ans, respBuf[:rn])
-				if key != "" {
-					dp.cacheStore(key, ans)
+				failures++
+				// Immediately hedge to next upstream on fast failure
+				launch(launched)
+			case <-timer.C:
+				launch(launched)
+				if launched < len(dp.upstreams) {
+					timer.Reset(dnsHedgeDelay)
 				}
-				return ans
+			case <-ctx.Done():
+				return nil
+			}
+		} else {
+			select {
+			case resp := <-resCh:
+				if len(resp) >= 12 {
+					return resp
+				}
+				failures++
+			case <-ctx.Done():
+				return nil
 			}
 		}
-		_ = conn.Close()
 	}
-
-	return BuildServFailResponse(pkt, endOffset)
+	return nil
 }
 
 func forwardDnsTCP(upstream string, pkt []byte) []byte {

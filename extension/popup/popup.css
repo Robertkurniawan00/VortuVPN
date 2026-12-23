@@ -1,11 +1,12 @@
 :root {
-  --bg-main: #0D1117;
-  --bg-card: #161C28;
-  --bg-input: #1C2332;
-  --border: #242E42;
+  --bg-main: #0B101B;
+  --bg-card: #151E30;
+  --bg-input: #1A253A;
+  --border: #22304A;
   --text-main: #F3F6FA;
-  --text-muted: #8B98AE;
-  --accent: #2DD4BF;
+  --text-muted: #8A9AB5;
+  --accent: #3B9BFF;
+  --accent-bright: #60A5FA;
   --success: #10B981;
   --warning: #F59E0B;
 }
@@ -67,8 +68,13 @@ body {
 }
 
 .status-badge.connected {
-  background: rgba(45, 212, 191, 0.16);
-  color: var(--accent);
+  background: rgba(59, 155, 255, 0.18);
+  color: var(--accent-bright);
+}
+
+.status-badge.shield-only {
+  background: rgba(245, 158, 11, 0.18);
+  color: var(--warning);
 }
 
 .hero {
@@ -83,7 +89,7 @@ body {
   width: 86px;
   height: 86px;
   border-radius: 50%;
-  background: #141B27;
+  background: #101726;
   border: 3px solid var(--border);
   color: var(--text-muted);
   cursor: pointer;
@@ -95,14 +101,21 @@ body {
 
 .power-button:hover {
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--accent-bright);
 }
 
 .power-button.connected {
-  background: #0F2E2B;
+  background: #112A4C;
   border-color: var(--accent);
-  color: var(--accent);
-  box-shadow: 0 0 22px rgba(45, 212, 191, 0.28);
+  color: var(--accent-bright);
+  box-shadow: 0 0 22px rgba(59, 155, 255, 0.32);
+}
+
+.power-button.shield-only {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: var(--warning);
+  color: var(--warning);
+  box-shadow: 0 0 18px rgba(245, 158, 11, 0.22);
 }
 
 .power-icon {
@@ -384,7 +397,7 @@ input:checked + .slider:before {
 .mode-tab.active {
   background: var(--bg-input);
   color: var(--accent);
-  box-shadow: inset 0 0 0 1px rgba(45, 212, 191, 0.25);
+  box-shadow: inset 0 0 0 1px rgba(59, 155, 255, 0.30);
 }
 
 .btn-mini-action {

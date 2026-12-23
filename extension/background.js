@@ -283,11 +283,17 @@ function getCombinedBypass(state, coreStatus) {
   ]));
 }
 
-async function applyProxySettings(state, coreStatus) {
+let lastAppliedProxySig = null;
+let lastAppliedPrivacySig = null;
+
+async function applyProxySettings(state, coreStatus, force = false) {
   if (!state.connected) {
+    const offSig = "direct";
+    if (!force && lastAppliedProxySig === offSig) return true;
     await setProxyConfigAsync({ mode: "direct" });
     chrome.action.setBadgeText({ text: "" });
     chrome.action.setTitle({ title: "VortuVPN (Disconnected)" });
+    lastAppliedProxySig = offSig;
     return true;
   }
 
@@ -309,17 +315,23 @@ async function applyProxySettings(state, coreStatus) {
         port: state.activeExtProxy.port
       };
     } else {
+      const directSig = "ext_empty";
+      if (!force && lastAppliedProxySig === directSig) return false;
       await setProxyConfigAsync({ mode: "direct" });
       chrome.action.setBadgeText({ text: "" });
+      lastAppliedProxySig = directSig;
       return false;
     }
   } else {
     // Desktop mode
     if (!coreStatus) {
+      const offlineSig = "desktop_offline";
+      if (!force && lastAppliedProxySig === offlineSig) return false;
       await setProxyConfigAsync({ mode: "direct" });
       chrome.action.setBadgeText({ text: "OFF" });
       chrome.action.setBadgeBackgroundColor({ color: "#F59E0B" });
       chrome.action.setTitle({ title: "VortuVPN Core Offline — Proxy Paused" });
+      lastAppliedProxySig = offlineSig;
       return false;
     }
     const basePreset = state.selectedServer === "desktop_http" ? PRESET_SERVERS.desktop_http : PRESET_SERVERS.desktop_socks5;
@@ -330,12 +342,24 @@ async function applyProxySettings(state, coreStatus) {
   }
 
   const combinedBypass = getCombinedBypass(state, state.mode === "desktop" ? coreStatus : null);
+  const isShieldOnly = state.mode === "desktop" && coreStatus && coreStatus.state !== "Connected";
+  const sig = JSON.stringify({
+    s: server,
+    lan: !!state.bypassLan,
+    b: combinedBypass,
+    shd: !!isShieldOnly
+  });
+  if (!force && lastAppliedProxySig === sig) {
+    return true;
+  }
+
   const pacSource = buildPacScript(server, !!state.bypassLan, combinedBypass);
   const res = await setProxyConfigAsync({
     mode: "pac_script",
     pacScript: { data: pacSource }
   });
   if (!res.ok) {
+    lastAppliedProxySig = null;
     chrome.action.setBadgeText({ text: "ERR" });
     chrome.action.setBadgeBackgroundColor({ color: "#EF4444" });
     chrome.action.setTitle({ title: `VortuVPN Proxy Blocked: ${res.error}` });
@@ -343,7 +367,6 @@ async function applyProxySettings(state, coreStatus) {
   }
 
   // Clearly distinguish Shield-Proxy-Only (real IP exposed) from active Desktop L3 VPN tunnel.
-  const isShieldOnly = state.mode === "desktop" && coreStatus && coreStatus.state !== "Connected";
   if (isShieldOnly) {
     chrome.action.setBadgeText({ text: "SHD" });
     chrome.action.setBadgeBackgroundColor({ color: "#F59E0B" });
@@ -353,6 +376,7 @@ async function applyProxySettings(state, coreStatus) {
     chrome.action.setBadgeBackgroundColor({ color: "#10b981" });
     chrome.action.setTitle({ title: `VortuVPN Active (${server.name})` });
   }
+  lastAppliedProxySig = sig;
   return true;
 }
 
@@ -379,31 +403,35 @@ async function syncShieldToCore(enabled) {
   }
 }
 
-async function applyPrivacySettings(state, pushShieldToCore = false) {
-  if (chrome.privacy && chrome.privacy.network && chrome.privacy.network.webRTCIPHandlingPolicy) {
-    try {
-      if (state.webrtcShield && state.connected) {
-        await chrome.privacy.network.webRTCIPHandlingPolicy.set({
-          value: "disable_non_proxied_udp"
-        });
-      } else {
-        await chrome.privacy.network.webRTCIPHandlingPolicy.clear({});
+async function applyPrivacySettings(state, pushShieldToCore = false, force = false) {
+  const sig = `${!!state.webrtcShield}|${!!state.trackerShield}|${!!state.connected}`;
+  if (force || lastAppliedPrivacySig !== sig) {
+    if (chrome.privacy && chrome.privacy.network && chrome.privacy.network.webRTCIPHandlingPolicy) {
+      try {
+        if (state.webrtcShield && state.connected) {
+          await chrome.privacy.network.webRTCIPHandlingPolicy.set({
+            value: "disable_non_proxied_udp"
+          });
+        } else {
+          await chrome.privacy.network.webRTCIPHandlingPolicy.clear({});
+        }
+      } catch {
+        // Ignore if browser policy locks privacy API
       }
-    } catch {
-      // Ignore if browser policy locks privacy API
     }
-  }
 
-  if (chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateEnabledRulesets) {
-    const enableTrackers = !!(state.trackerShield && state.connected);
-    try {
-      await chrome.declarativeNetRequest.updateEnabledRulesets({
-        enableRulesetIds: enableTrackers ? ["tracker_rules"] : [],
-        disableRulesetIds: enableTrackers ? [] : ["tracker_rules"]
-      });
-    } catch {
-      // Ignore if ruleset API is restricted
+    if (chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateEnabledRulesets) {
+      const enableTrackers = !!(state.trackerShield && state.connected);
+      try {
+        await chrome.declarativeNetRequest.updateEnabledRulesets({
+          enableRulesetIds: enableTrackers ? ["tracker_rules"] : [],
+          disableRulesetIds: enableTrackers ? [] : ["tracker_rules"]
+        });
+      } catch {
+        // Ignore if ruleset API is restricted
+      }
     }
+    lastAppliedPrivacySig = sig;
   }
 
   if (pushShieldToCore && state.mode === "desktop") {
@@ -411,10 +439,10 @@ async function applyPrivacySettings(state, pushShieldToCore = false) {
   }
 }
 
-async function syncAllWithCore(state, pushShieldToCore = false) {
+async function syncAllWithCore(state, pushShieldToCore = false, force = false) {
   const coreStatus = await fetchCoreStatus();
-  const proxyActive = await applyProxySettings(state, coreStatus);
-  await applyPrivacySettings({ ...state, connected: state.connected && proxyActive }, pushShieldToCore);
+  const proxyActive = await applyProxySettings(state, coreStatus, force);
+  await applyPrivacySettings({ ...state, connected: state.connected && proxyActive }, pushShieldToCore, force);
   return coreStatus;
 }
 

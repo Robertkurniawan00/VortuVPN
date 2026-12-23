@@ -2,7 +2,7 @@
 ; Compile with ISCC.exe after running build.ps1
 
 #define MyAppName "VortuVPN"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "VortuVPN"
 #define MyAppExeName "VortuVPN.exe"
 
@@ -16,8 +16,8 @@ DefaultGroupName={#MyAppName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
-SetupIconFile=..\src\VortuVPN.App\Resources\vortuvpn.ico
-UninstallDisplayIcon={app}\{#MyAppExeName}
+SetupIconFile=..\src\VortuVPN.App\Resources\vortuvpn-shortcut.ico
+UninstallDisplayIcon={app}\vortuvpn-shortcut.ico
 AppMutex=Local\VortuVPNDesktopUI
 OutputDir=..\dist
 OutputBaseFilename=VortuVPN-Setup-x64
